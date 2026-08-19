@@ -69,6 +69,16 @@ export default function Home() {
 
   useEffect(() => revokeBlob, [revokeBlob]);
 
+  useEffect(() => {
+    const heartbeat = () => {
+      void fetch("/api/heartbeat", { method: "POST", keepalive: true }).catch(() => { });
+    };
+
+    heartbeat();
+    const id = window.setInterval(heartbeat, 20_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const handleConvert = useCallback(async () => {
     const trimmed = url.trim();
     if (!trimmed) {

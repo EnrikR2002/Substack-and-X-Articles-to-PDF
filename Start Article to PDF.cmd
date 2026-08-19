@@ -37,6 +37,7 @@ echo   Starting on http://localhost:3000
 echo   Leave this window open while you use it. Press Ctrl+C to stop.
 echo.
 
+set "LOCAL_AUTO_SHUTDOWN=1"
 start "" "http://localhost:3000"
 call npm run start
 goto :eof
