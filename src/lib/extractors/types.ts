@@ -31,6 +31,8 @@ export interface ListItem {
   runs?: InlineRun[];
   /** Optional nested children — rendered with deeper indentation */
   children?: ListItem[];
+  /** Whether `children` came from an <ol> (numbered) or a <ul> (bulleted) */
+  childrenOrdered?: boolean;
 }
 
 export interface TableCell {
@@ -48,8 +50,16 @@ export type Block =
   | { type: "heading"; level: 1 | 2 | 3 | 4; text: string; runs?: InlineRun[] }
   | { type: "paragraph"; text: string; runs?: InlineRun[] }
   | { type: "quote"; text: string; runs?: InlineRun[] }
-  | { type: "list"; ordered: boolean; items: ListItem[] }
-  | { type: "image"; url: string; caption?: string; alt?: string }
+  | { type: "list"; ordered: boolean; items: ListItem[]; start?: number }
+  | {
+      type: "image";
+      url: string;
+      /** Tried when `url` can't be fetched — e.g. the full-resolution
+       *  original is gone but the CDN thumbnail still resolves. */
+      fallbackUrl?: string;
+      caption?: string;
+      alt?: string;
+    }
   | { type: "code"; text: string }
   | { type: "table"; rows: TableRow[]; caption?: string }
   | { type: "divider" }
@@ -74,6 +84,8 @@ export interface ExtractedArticle {
   coverImageUrl?: string;
   /** Body content as a sequence of blocks */
   blocks: Block[];
+  /** Estimated reading time in minutes, shown in the PDF header */
+  readingMinutes?: number;
   /** Optional warning shown to the user (e.g. partial extraction) */
   warning?: string;
 }

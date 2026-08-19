@@ -40,15 +40,15 @@ export async function extractArticle(rawUrl: string): Promise<ExtractedArticle> 
     return extractX(url);
   }
 
-  // Substack — *.substack.com, substack.com itself, or custom domains
-  // with /p/* paths. The URL parser accepts all three Substack URL shapes
-  // (canonical, custom-domain, and the network profile URL
-  // `substack.com/@handle/p-{id}`).
+  // Substack — *.substack.com, substack.com itself, open.substack.com
+  // share links, or custom domains with /p/* paths.
   if (host.endsWith(".substack.com") || host === "substack.com") {
     const subParsed = parseSubstackUrl(url);
     if (subParsed.kind === "invalid") {
       throw new ExtractionError(
-        "Please link to a specific Substack post. Accepted formats: https://example.substack.com/p/slug or https://substack.com/@handle/p-12345.",
+        "Please link to a specific Substack post. Accepted formats: " +
+          "https://example.substack.com/p/slug, https://substack.com/@handle/p-12345, " +
+          "or https://open.substack.com/pub/name/p/slug.",
       );
     }
     return extractSubstack(url);

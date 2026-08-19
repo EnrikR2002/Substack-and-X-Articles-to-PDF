@@ -1,51 +1,43 @@
-import type { Block, ExtractedArticle } from "./types";
+import type { Block, ExtractedArticle, InlineRun } from "./types";
 import { ExtractionError } from "./types";
 
 const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /**
- * Twitter / X syndication API. Returns the full tweet JSON including
- * media, quoted tweets, and — importantly for X articles — the linked
- * `article` object with title / cover / preview.
+ * X's public syndication endpoint — the same one the embedded-tweet
+ * widget uses on third-party sites, so it needs no authentication.
  *
- * The token parameter is checked by Twitter but the constant string
- * `SECRET_TOKEN` works for unauthenticated calls. This is the same
- * endpoint the embedded tweet widget uses on third-party sites.
+ * Its response shape has drifted over time. Two fields that moved and
+ * silently broke the old extractor:
+ *   - media now lives in `mediaDetails` (and `photos`); the objects left
+ *     in `entities.media` no longer carry `media_url_https`, so every
+ *     image was dropped from the PDF;
+ *   - quoted posts are under `quoted_tweet`, not `quoted_status`.
  */
 const SYNDICATION_BASE = "https://cdn.syndication.twimg.com";
 
-interface TweetMedia {
-  media_url_https?: string;
-  url?: string;
+interface MediaDetail {
   type?: string;
-  alt_text?: string | null;
+  media_url_https?: string;
   ext_alt_text?: string | null;
-}
-
-interface TweetEntityUrl {
-  expanded_url?: string;
-  display_url?: string;
   url?: string;
+  expanded_url?: string;
+  indices?: [number, number];
+  video_info?: { variants?: Array<{ url?: string; content_type?: string; bitrate?: number }> };
 }
 
 interface TweetUser {
   name?: string;
   screen_name?: string;
-  profile_image_url_https?: string;
 }
 
 interface TweetArticle {
   title?: string;
   preview_text?: string;
   rest_id?: string;
-  cover_media?: {
-    media_info?: {
-      original_img_url?: string;
-      original_img_width?: number;
-      original_img_height?: number;
-    };
-  };
+  cover_media?: { media_info?: { original_img_url?: string } };
 }
 
 interface TweetResponse {
@@ -53,33 +45,37 @@ interface TweetResponse {
   text?: string;
   full_text?: string;
   created_at?: string;
+  display_text_range?: [number, number];
   user?: TweetUser;
   entities?: {
-    media?: TweetMedia[];
-    urls?: TweetEntityUrl[];
+    media?: MediaDetail[];
+    urls?: Array<{ url?: string; expanded_url?: string; display_url?: string }>;
   };
-  extended_entities?: {
-    media?: TweetMedia[];
-  };
+  extended_entities?: { media?: MediaDetail[] };
+  mediaDetails?: MediaDetail[];
+  photos?: Array<{ url?: string; width?: number; height?: number }>;
   article?: TweetArticle;
+  quoted_tweet?: TweetResponse;
   quoted_status?: TweetResponse;
+  /** Present when the post is a long-form "note" whose full body the
+   *  syndication endpoint does not return. */
+  note_tweet?: { id?: string; text?: string };
+  favorite_count?: number;
+  conversation_count?: number;
 }
 
-/**
- * Parse a URL into a tweet-id / article-id pair.
- *
- * Accepts:
- *   https://x.com/{user}/status/{id}
- *   https://twitter.com/{user}/status/{id}
- *   https://x.com/i/article/{id}             (article URL — needs lookup)
- *   https://x.com/{user}/article/{id}         (rare article URL form)
- */
 export interface ParsedXUrl {
   kind: "tweet" | "article";
   id: string;
   handle?: string;
 }
 
+/**
+ * Parse an X URL.
+ *
+ * Accepts x.com and twitter.com, `/status/{id}` (with or without a
+ * trailing `/photo/1` etc.), and the two article URL shapes.
+ */
 export function parseXUrl(rawUrl: string): ParsedXUrl | null {
   let u: URL;
   try {
@@ -88,24 +84,22 @@ export function parseXUrl(rawUrl: string): ParsedXUrl | null {
     return null;
   }
   const host = u.hostname.replace(/^www\./, "");
-  if (host !== "x.com" && host !== "twitter.com") return null;
+  if (host !== "x.com" && host !== "twitter.com" && host !== "mobile.twitter.com") {
+    return null;
+  }
 
   const parts = u.pathname.split("/").filter(Boolean);
 
-  // /i/article/{id}
-  if (parts.length === 2 && parts[0] === "i" && parts[1] === "article") {
-    // missing id
-    return null;
-  }
-  if (parts.length === 3 && parts[0] === "i" && parts[1] === "article") {
+  if (parts[0] === "i" && parts[1] === "article" && parts[2]) {
     return { kind: "article", id: parts[2] };
   }
-  // /{user}/status/{id}
-  if (parts.length === 3 && parts[1] === "status") {
-    return { kind: "tweet", id: parts[2], handle: parts[0] };
+  // /{user}/status/{id}[/photo/1]
+  const statusIdx = parts.indexOf("status");
+  if (statusIdx > 0 && parts[statusIdx + 1]) {
+    const id = parts[statusIdx + 1].replace(/\D/g, "");
+    if (id) return { kind: "tweet", id, handle: parts[0] };
   }
-  // /{user}/article/{id}
-  if (parts.length === 3 && parts[1] === "article") {
+  if (parts[1] === "article" && parts[2]) {
     return { kind: "article", id: parts[2], handle: parts[0] };
   }
   return null;
@@ -117,285 +111,229 @@ async function fetchTweetJson(tweetId: string): Promise<TweetResponse> {
   )}&token=SECRET_TOKEN&lang=en&dnt=true`;
   let res: Response;
   try {
-    res = await fetch(url, {
-      headers: { "User-Agent": USER_AGENT },
-    });
+    res = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
   } catch (err) {
     throw new ExtractionError(
-      `Could not reach X syndication API: ${(err as Error).message}`,
+      `Could not reach X: ${(err as Error).message}`,
       err,
     );
   }
   if (res.status === 404) {
     throw new ExtractionError(
-      `Tweet ${tweetId} was not found (HTTP 404). It may be deleted, private, or the URL is wrong.`,
+      `Post ${tweetId} was not found. It may be deleted, private, or from a protected account.`,
     );
   }
-  if (!res.ok) {
-    throw new ExtractionError(
-      `X syndication API returned HTTP ${res.status}.`,
-    );
-  }
+  if (!res.ok) throw new ExtractionError(`X returned HTTP ${res.status}.`);
+
   const data = (await res.json()) as TweetResponse;
-  if (!data || !data.id_str) {
-    throw new ExtractionError("X API returned an empty response.");
-  }
+  if (!data?.id_str) throw new ExtractionError("X returned an empty response for that post.");
   return data;
 }
 
+/** All media attached to a post, across the old and new field names. */
+function mediaOf(tweet: TweetResponse): MediaDetail[] {
+  const details = tweet.mediaDetails ?? tweet.extended_entities?.media ?? [];
+  if (details.some((m) => m.media_url_https)) return details;
+  // Last resort: the `photos` array carries bare URLs.
+  return (tweet.photos ?? [])
+    .filter((p) => p.url)
+    .map((p) => ({ type: "photo", media_url_https: p.url }));
+}
+
 /**
- * Expand t.co short URLs to their real destinations.
- * Twitter returns the expanded URL alongside each short URL in `entities.urls`.
+ * The visible body of a post.
+ *
+ * `text` has the media's t.co link appended, and `display_text_range`
+ * marks where the human-written part ends — trimming to it removes the
+ * stray "https://t.co/…" that used to end every converted post.
  */
-function expandUrls(text: string, urls: TweetEntityUrl[]): string {
-  let out = text;
-  for (const u of urls) {
-    if (u.url && u.expanded_url) {
-      out = out.split(u.url).join(u.expanded_url);
-    }
+function bodyText(tweet: TweetResponse): string {
+  const raw = tweet.note_tweet?.text || tweet.full_text || tweet.text || "";
+  const range = tweet.display_text_range;
+  let text =
+    range && range.length === 2 && range[1] <= raw.length ? raw.slice(range[0], range[1]) : raw;
+
+  for (const u of tweet.entities?.urls ?? []) {
+    if (u.url && u.expanded_url) text = text.split(u.url).join(u.expanded_url);
   }
-  return out;
+  // Drop any media links that survived the range trim.
+  for (const m of mediaOf(tweet)) {
+    if (m.url) text = text.split(m.url).join("");
+  }
+  return text.trim();
 }
 
-/** Strip the trailing link to the article itself — the article preview
- *  is rendered separately as a styled block. */
-function stripTrailingArticleLink(
-  text: string,
-  articleRestId?: string,
-): string {
-  if (!articleRestId) return text;
-  // Remove any URL that ends with /article/{id}
-  return text.replace(
-    new RegExp(`https?://[^\\s]*?/article/${articleRestId}\\b`, "g"),
-    "",
-  ).trim();
+const URL_RE = /https?:\/\/[^\s]+/g;
+
+/** Split text into runs so URLs become clickable links in the PDF. */
+function linkifyRuns(text: string): InlineRun[] {
+  const runs: InlineRun[] = [];
+  let last = 0;
+  for (const match of text.matchAll(URL_RE)) {
+    const start = match.index ?? 0;
+    if (start > last) runs.push({ text: text.slice(last, start) });
+    // Trailing punctuation belongs to the sentence, not to the URL.
+    const url = match[0].replace(/[.,;:)\]]+$/, "");
+    runs.push({ text: url, link: url });
+    last = start + url.length;
+  }
+  if (last < text.length) runs.push({ text: text.slice(last) });
+  return runs;
 }
 
-function buildBlocksFromTweet(tweet: TweetResponse): Block[] {
+function paragraphsFrom(text: string): Block[] {
+  return text
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => ({ type: "paragraph" as const, text: p, runs: linkifyRuns(p) }));
+}
+
+function mediaBlocks(tweet: TweetResponse): Block[] {
   const blocks: Block[] = [];
-
-  const rawText = tweet.full_text || tweet.text || "";
-  const urls = tweet.entities?.urls ?? [];
-  const articleRestId = tweet.article?.rest_id;
-
-  let text = expandUrls(rawText, urls);
-  text = stripTrailingArticleLink(text, articleRestId);
-
-  // Tweet text → paragraph(s). Preserve line breaks.
-  if (text) {
-    const paragraphs = text.split(/\n+/).filter((p) => p.trim());
-    for (const p of paragraphs) {
-      blocks.push({ type: "paragraph", text: p.trim() });
-    }
-  }
-
-  // Quoted tweet → blockquote
-  if (tweet.quoted_status) {
-    const q = tweet.quoted_status;
-    const qText = expandUrls(q.full_text || q.text || "", q.entities?.urls ?? []);
-    const qUser = q.user ? `@${q.user.screen_name}` : "";
-    blocks.push({
-      type: "quote",
-      text: qText.trim() + (qUser ? `\n— ${qUser}` : ""),
-    });
-  }
-
-  // Media (photos / videos). For videos we use the thumbnail poster image.
-  const media = tweet.extended_entities?.media ?? tweet.entities?.media ?? [];
-  for (const m of media) {
+  for (const m of mediaOf(tweet)) {
     const url = m.media_url_https;
     if (!url) continue;
-    const alt = m.ext_alt_text || m.alt_text || undefined;
-    if (m.type === "video" || m.type === "animated_gif") {
-      blocks.push({
-        type: "image",
-        url,
-        caption: m.type === "video" ? "[Video]" : "[Animated GIF]",
-        alt: alt || undefined,
-      });
-    } else {
-      blocks.push({ type: "image", url, alt: alt || undefined });
-    }
+    const alt = m.ext_alt_text || undefined;
+    const isVideo = m.type === "video" || m.type === "animated_gif";
+    blocks.push({
+      type: "image",
+      // X serves the full-resolution original from the `?name=large` form.
+      url: url.includes("?") ? url : `${url}?name=large`,
+      caption: isVideo
+        ? m.type === "video"
+          ? "Video — still frame; open the post to watch"
+          : "Animated GIF — still frame"
+        : undefined,
+      alt,
+    });
   }
-
   return blocks;
 }
 
-/**
- * Extract an X article's metadata from a tweet that links to it.
- * The tweet JSON contains an `article` field with title, preview text,
- * and cover image — but not the full body (which requires login).
- */
-function buildArticlePreviewBlocks(article: TweetArticle): Block[] {
-  const blocks: Block[] = [];
-  if (article.preview_text) {
-    blocks.push({ type: "paragraph", text: article.preview_text.trim() });
-  }
-  blocks.push({
-    type: "note",
-    text:
-      "The full body of this X article is only visible to logged-in readers on x.com. " +
-      "This PDF contains the article's title, cover image, and preview text.",
-  });
-  return blocks;
+function quotedBlocks(tweet: TweetResponse): Block[] {
+  const quoted = tweet.quoted_tweet ?? tweet.quoted_status;
+  if (!quoted) return [];
+  const text = bodyText(quoted);
+  if (!text) return [];
+  const who = quoted.user
+    ? `${quoted.user.name ?? ""}${quoted.user.screen_name ? ` (@${quoted.user.screen_name})` : ""}`
+    : "";
+  return [
+    {
+      type: "quote",
+      text: who ? `${who}\n${text}` : text,
+    },
+    ...mediaBlocks(quoted),
+  ];
 }
 
-export async function extractXTweet(
-  url: string,
-): Promise<ExtractedArticle> {
+export async function extractXTweet(url: string): Promise<ExtractedArticle> {
   const parsed = parseXUrl(url);
-  if (!parsed || parsed.kind !== "tweet") {
-    throw new ExtractionError("Not a tweet URL.");
-  }
-  const tweet = await fetchTweetJson(parsed.id);
+  if (!parsed || parsed.kind !== "tweet") throw new ExtractionError("Not a post URL.");
 
-  // If the tweet itself links to an X article, render the article preview
-  // as the primary content and the tweet as supporting context.
+  const tweet = await fetchTweetJson(parsed.id);
+  const user = tweet.user;
+  const author = user?.name || (parsed.handle ? `@${parsed.handle}` : undefined);
+
+  // --- A post that links to an X article ------------------------------
   if (tweet.article) {
     const article = tweet.article;
-    const cover = article.cover_media?.media_info?.original_img_url;
-
     const blocks: Block[] = [];
-
-    // Author info at the top
-    if (tweet.user) {
-      const name = tweet.user.name || "";
-      const handle = tweet.user.screen_name ? `@${tweet.user.screen_name}` : "";
-      blocks.push({
-        type: "paragraph",
-        text: `Published by ${name}${handle ? ` (${handle})` : ""}`,
-      });
-    }
-    if (tweet.created_at) {
-      blocks.push({
-        type: "paragraph",
-        text: new Date(tweet.created_at).toLocaleDateString("en-US", {
-          year: "numeric",
-          month: "long",
-          day: "numeric",
-        }),
-      });
-    }
-
-    blocks.push({ type: "divider" });
-
-    // Note: the cover image is rendered via `coverImageUrl` at the top of
-    // the PDF (see pdf-generator.ts writeCoverImage). We deliberately do
-    // NOT push it as a block here — otherwise it would be embedded twice.
-
-    if (article.preview_text) {
-      blocks.push({
-        type: "quote",
-        text: article.preview_text.trim(),
-      });
-    }
-
+    const preview = article.preview_text?.trim();
+    if (preview) blocks.push({ type: "quote", text: preview });
     blocks.push({
       type: "note",
       text:
-        "The full body of this X article is only visible to logged-in readers on x.com. " +
-        "This PDF contains the article's title, cover image, and preview text. " +
-        "Open the original URL in a browser to read the complete article.",
+        "The full body of an X article is only visible to logged-in readers on x.com, " +
+        "so this PDF contains its title, cover image and preview text. Open the original " +
+        "link to read the rest.",
     });
 
-    blocks.push({ type: "divider" });
-
-    // Also include the original tweet's media (if any) below the article preview
-    const tweetBlocks = buildBlocksFromTweet(tweet).filter(
-      (b) => b.type !== "paragraph" || b.text.trim().length > 0,
-    );
-    // Drop the leading "link to article" paragraph — we already rendered the
-    // article preview above.
-    const filtered = tweetBlocks.filter((b, idx) => {
-      if (idx === 0 && b.type === "paragraph" && b.text.trim() === "") {
-        return false;
-      }
-      return true;
-    });
-    if (filtered.length) {
-      blocks.push({ type: "heading", level: 2, text: "Original post" });
-      blocks.push(...filtered);
+    const postBody = bodyText(tweet);
+    const rest: Block[] = [...paragraphsFrom(postBody), ...mediaBlocks(tweet)];
+    if (rest.length) {
+      blocks.push({ type: "divider" }, { type: "heading", level: 2, text: "Original post" }, ...rest);
     }
 
     return {
       source: "x",
       sourceUrl: url,
-      title: article.title || "Untitled X Article",
-      subtitle: undefined,
-      author: tweet.user?.name,
-      authorHandle: tweet.user?.screen_name,
+      title: article.title || "Untitled X article",
+      author,
+      authorHandle: user?.screen_name ?? parsed.handle,
       publishedAt: tweet.created_at,
-      coverImageUrl: cover,
+      coverImageUrl: article.cover_media?.media_info?.original_img_url,
       blocks,
-      warning:
-        "X article body requires authentication; only the preview is included.",
+      warning: "X article bodies require sign-in; only the preview could be included.",
     };
   }
 
-  // --- Plain tweet (no linked article) ---------------------------------
-  const blocks = buildBlocksFromTweet(tweet);
-  const user = tweet.user;
-  const author = user?.name || (parsed.handle ? `@${parsed.handle}` : undefined);
+  // --- A normal post ---------------------------------------------------
+  const text = bodyText(tweet);
+  const blocks: Block[] = [
+    ...paragraphsFrom(text),
+    ...quotedBlocks(tweet),
+    ...mediaBlocks(tweet),
+  ];
 
-  // Use tweet text as the title (truncated) if no media, else generic.
-  const fullText = expandUrls(tweet.full_text || tweet.text || "", tweet.entities?.urls ?? []);
-  const title = fullText
-    .replace(/https?:\/\/\S+/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 120);
-  const finalTitle = title || `Tweet by @${user?.screen_name ?? parsed.handle ?? "user"}`;
+  if (!blocks.length) {
+    throw new ExtractionError("That post has no text or media we can extract.");
+  }
 
-  // First image as cover
-  const firstImage = (tweet.extended_entities?.media ?? tweet.entities?.media ?? [])
-    .find((m) => m.media_url_https);
+  // Title: the first sentence or the first ~100 characters of the post.
+  const flat = text.replace(URL_RE, "").replace(/\s+/g, " ").trim();
+  const firstSentence = flat.split(/(?<=[.!?])\s/)[0] ?? flat;
+  const base = firstSentence.length > 12 && firstSentence.length <= 110 ? firstSentence : flat;
+  const title =
+    (base.length > 110 ? `${base.slice(0, 110).trimEnd()}…` : base) ||
+    `Post by @${user?.screen_name ?? parsed.handle ?? "unknown"}`;
+
+  const media = mediaOf(tweet);
 
   return {
     source: "x",
     sourceUrl: url,
-    title: finalTitle + (fullText.length > 120 ? "…" : ""),
+    title,
     author,
-    authorHandle: user?.screen_name || parsed.handle,
+    authorHandle: user?.screen_name ?? parsed.handle,
     publishedAt: tweet.created_at,
-    coverImageUrl: firstImage?.media_url_https,
+    coverImageUrl: undefined, // media is rendered inline, in post order
     blocks,
+    warning:
+      tweet.note_tweet && !tweet.note_tweet.text
+        ? "This is a long-form X post. X's public API only returns the first part of the " +
+          "text, so the PDF may be shorter than the original."
+        : media.some((m) => m.type === "video")
+          ? "Videos can't be embedded in a PDF; a still frame is included instead."
+          : undefined,
   };
 }
 
 /**
- * Handle a direct X article URL (e.g. https://x.com/i/article/123).
- *
- * The article body requires login, but we can try a couple of public
- * lookup strategies to at least recover the title / cover / preview:
- *   1. The article URL itself doesn't work with the syndication API.
- *   2. We can't search for the linking tweet without auth either.
- *
- * So the honest thing to do is explain the limitation and ask the user
- * to paste the URL of the *tweet* that links to the article (which we
- * CAN extract — see `extractXTweet`).
+ * Direct article URLs (x.com/i/article/{id}) need authentication for the
+ * body. We try the syndication endpoint in case the id doubles as the
+ * seed post's id, then explain the limitation.
  */
 export async function extractXArticle(
   url: string,
   parsed: ParsedXUrl,
 ): Promise<ExtractedArticle> {
-  // Try the syndication API anyway — sometimes Twitter aliases article IDs
-  // into tweet IDs for the cover tweet.
   try {
     const tweet = await fetchTweetJson(parsed.id);
-    if (tweet.article) {
-      // Found via the article's seed tweet directly.
-      return extractXTweet(
+    if (tweet.article && tweet.id_str) {
+      return await extractXTweet(
         `https://x.com/${tweet.user?.screen_name ?? "i"}/status/${tweet.id_str}`,
       );
     }
   } catch {
-    /* fall through */
+    /* fall through to the explanation below */
   }
 
   throw new ExtractionError(
-    "Direct X article URLs (x.com/i/article/...) require Twitter authentication to fetch the full body. " +
-      "Please paste the URL of the tweet that links to the article — that tweet contains the article's " +
-      "title, cover image, and preview text, which we CAN extract.",
+    "Direct X article links (x.com/i/article/…) need a signed-in session to read the body. " +
+      "Paste the link to the post that shares the article instead — that one includes its " +
+      "title, cover image and preview.",
   );
 }
 
@@ -403,11 +341,8 @@ export async function extractX(url: string): Promise<ExtractedArticle> {
   const parsed = parseXUrl(url);
   if (!parsed) {
     throw new ExtractionError(
-      "Could not parse X/Twitter URL. Expected a /status/{id} or /i/article/{id} URL.",
+      "Could not read that X link. Expected x.com/{user}/status/{id} or x.com/i/article/{id}.",
     );
   }
-  if (parsed.kind === "article") {
-    return extractXArticle(url, parsed);
-  }
-  return extractXTweet(url);
+  return parsed.kind === "article" ? extractXArticle(url, parsed) : extractXTweet(url);
 }

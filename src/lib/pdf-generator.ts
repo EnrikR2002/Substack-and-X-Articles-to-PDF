@@ -1,1279 +1,1073 @@
 import PDFDocument from "pdfkit";
-import path from "node:path";
-import fs from "node:fs";
 import type {
   Block,
   ExtractedArticle,
   InlineRun,
   ListItem,
+  TableRow,
 } from "./extractors/types";
-
-const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+import { coverageFromDoc, makeSanitizer, registerFonts, type FontSet } from "./fonts";
+import {
+  createImageLoader,
+  sliceVertically,
+  type ImageLoader,
+  type PreparedImage,
+} from "./image";
 
 /** Page geometry (A4 in points; 1pt = 1/72 inch). */
 const PAGE = { width: 595.28, height: 841.89 };
 const MARGIN = 56; // ~0.78in
+const FOOTER_HEIGHT = 28; // reserved strip at the bottom of every page
 const CONTENT_WIDTH = PAGE.width - MARGIN * 2;
 
-/* ------------------------------------------------------------------ */
-/*  Font registration                                                  */
-/* ------------------------------------------------------------------ */
-
-/**
- * IMPORTANT: pdfkit ships with 14 "Standard" PDF fonts (Helvetica,
- * Helvetica-Bold, Times, Courier, etc.) that use WinAnsiEncoding.
- * WinAnsiEncoding only covers Latin-1 + a handful of extras — it CANNOT
- * render Greek letters (α, β, γ), math arrows (→, ←), bullet glyphs
- * beyond U+2022 (○, ▪, ◦), em dashes, curly quotes, etc.
- *
- * Crucially, pdfkit checks the standard-font list BEFORE the registered
- * font registry when resolving a font by name. So calling
- *   doc.registerFont("Helvetica", "/path/to/LiberationSans.ttf")
- * does NOT override the built-in Helvetica — when you later call
- *   doc.font("Helvetica")
- * pdfkit still uses the built-in Standard font with WinAnsiEncoding.
- * (This is what caused the "weird E% thing" bug: α → `;`, ○ → `%Ë`,
- * ▪ → `%ª`, and the rest of the line cascading into garbage bytes.)
- *
- * The fix: register the TTFs under CUSTOM names that don't collide
- * with the Standard 14 (we use "Body", "Body-Bold", etc.) and update
- * every `doc.font(...)` call in this file to use those custom names.
- * pdfkit then resolves to the registered TTF, which embeds the full
- * Unicode cmap and supports every glyph the font ships with.
- *
- * Liberation Sans (shipped with the sandbox OS) is metrically equivalent
- * to Helvetica/Arial, so the existing layout math (line heights, char
- * widths) stays correct. It also ships with Greek, Cyrillic, math,
- * and geometric-shape glyphs, which covers everything we encounter in
- * Substack articles (chemical names like "5α-reductase", bullet sub-
- * levels like ○ and ▪, em dashes, curly quotes, etc.).
- *
- * If Liberation Sans isn't available, we silently fall back to the
- * built-in standard font for that name — Unicode glyphs will then
- * render as missing-glyph squares, but the document is still usable.
- */
-
-/** Logical names for the fonts used throughout the PDF generator. */
-export const FONT_NAMES = {
-  body: "Body-Regular",
-  bodyBold: "Body-Bold",
-  bodyItalic: "Body-Italic",
-  bodyBoldItalic: "Body-BoldItalic",
-  mono: "Mono-Regular",
-  monoBold: "Mono-Bold",
+/** Type sizes, kept in one place so the document stays proportional. */
+const TYPE = {
+  title: 20,
+  subtitle: 12.5,
+  meta: 9.5,
+  h1: 17,
+  h2: 14,
+  h3: 12,
+  h4: 11,
+  body: 11,
+  quote: 11,
+  list: 11,
+  table: 9.5,
+  code: 9,
+  caption: 8.5,
+  footer: 8,
 } as const;
 
-let fontsRegistered = false;
-function registerUnicodeFonts(doc: PDFDocument.PDFDocument) {
-  if (fontsRegistered) return;
-  fontsRegistered = true;
-  const dirs = [
-    "/usr/share/fonts/truetype/liberation",
-    "/usr/share/fonts/truetype/dejavu",
-  ];
-  const resolve = (name: string): string | null => {
-    for (const d of dirs) {
-      const p = path.join(d, name);
-      if (fs.existsSync(p)) return p;
-    }
-    return null;
-  };
-  const reg = (name: string, file: string) => {
-    const p = resolve(file);
-    if (!p) return false;
-    try {
-      doc.registerFont(name, p);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  // Body: Liberation Sans (custom names — NOT "Helvetica" — so pdfkit
-  // actually picks up the registered TTF and uses its Unicode cmap).
-  reg(FONT_NAMES.body, "LiberationSans-Regular.ttf");
-  reg(FONT_NAMES.bodyBold, "LiberationSans-Bold.ttf");
-  reg(FONT_NAMES.bodyItalic, "LiberationSans-Italic.ttf");
-  reg(FONT_NAMES.bodyBoldItalic, "LiberationSans-BoldItalic.ttf");
-  // Mono: Liberation Mono for code blocks (Unicode-capable too).
-  reg(FONT_NAMES.mono, "LiberationMono-Regular.ttf");
-  reg(FONT_NAMES.monoBold, "LiberationMono-Bold.ttf");
-}
+const COLOR = {
+  ink: "#1a1a1a",
+  heading: "#111111",
+  muted: "#6b7280",
+  faint: "#9ca3af",
+  link: "#1d4ed8",
+  quote: "#44403c",
+  rule: "#e5e7eb",
+  quoteBar: "#d6d3d1",
+  codeBg: "#f4f4f5",
+  noteBg: "#fffbeb",
+  noteInk: "#92400e",
+  noteBorder: "#fcd34d",
+  tableHeadBg: "#f4f4f5",
+  tableRule: "#e4e4e7",
+} as const;
 
 /**
- * Pick the body font for a given styling combination. Returns one of
- * the FONT_NAMES.body* constants. Used everywhere a paragraph, list,
- * heading, or quote needs to switch fonts based on bold/italic runs.
+ * Unicode superscript digits. Substack footnote references arrive as
+ * `<sup>12</sup>`; rendering those as real superscript characters keeps
+ * them on the baseline grid instead of forcing a font-size + baseline
+ * hack inside pdfkit's continued-text chain (which cannot shift a
+ * baseline mid-line without corrupting the line layout).
  */
-function bodyFontFor(opts: { bold?: boolean; italic?: boolean }): string {
-  if (opts.bold && opts.italic) return FONT_NAMES.bodyBoldItalic;
-  if (opts.bold) return FONT_NAMES.bodyBold;
-  if (opts.italic) return FONT_NAMES.bodyItalic;
-  return FONT_NAMES.body;
-}
+const SUPERSCRIPT_DIGITS: Record<string, string> = {
+  "0": "⁰",
+  "1": "¹",
+  "2": "²",
+  "3": "³",
+  "4": "⁴",
+  "5": "⁵",
+  "6": "⁶",
+  "7": "⁷",
+  "8": "⁸",
+  "9": "⁹",
+  "+": "⁺",
+  "-": "⁻",
+  "(": "⁽",
+  ")": "⁾",
+};
 
-/**
- * Resolve a variant of the given base font for an inline run's styling.
- *
- * Why we need this: blocks like `quote` use an italic base font, but an
- * inline `<strong>` inside that quote should render as **bold-italic**,
- * not plain bold. The previous implementation special-cased the
- * "Helvetica-*" family names directly; this version works for any base
- * font in our FONT_NAMES registry by recognizing which family the base
- * font belongs to and returning the matching styled variant.
- *
- *   baseFontFamilyFor(FONT_NAMES.body,        bold, italic) -> Body-Bold / Body-Italic / Body-BoldItalic
- *   baseFontFamilyFor(FONT_NAMES.bodyItalic,  bold, italic) -> Body-BoldItalic / Body-Italic / Body-BoldItalic
- *   baseFontFamilyFor(FONT_NAMES.bodyBold,    bold, italic) -> Body-Bold / Body-BoldItalic / Body-BoldItalic
- *
- * For fonts outside the body family (e.g. mono), the base font is
- * returned unchanged — bold/italic mono variants aren't currently
- * used in this codebase.
- */
-function baseFontFamilyFor(
-  baseFont: string,
-  bold: boolean | undefined,
-  italic: boolean | undefined,
-): string {
-  const isBody = (
-    [
-      FONT_NAMES.body,
-      FONT_NAMES.bodyBold,
-      FONT_NAMES.bodyItalic,
-      FONT_NAMES.bodyBoldItalic,
-    ] as string[]
-  ).includes(baseFont);
-  if (!isBody) return baseFont;
-  return bodyFontFor({ bold, italic });
-}
-
-/**
- * Fetch an image as a Buffer. Returns null on any failure so the PDF
- * generator can skip the image instead of crashing the whole document.
- *
- * We set a generous timeout and follow redirects — Substack images live
- * behind a `substackcdn.com/image/fetch/...` proxy that may itself redirect
- * to S3 / Fastly.
- */
-async function fetchImageBuffer(
-  url: string,
-  timeoutMs = 20000,
-): Promise<{ buffer: Buffer; contentType: string } | null> {
-  try {
-    const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), timeoutMs);
-    const res = await fetch(url, {
-      headers: { "User-Agent": USER_AGENT, Accept: "image/*,*/*;q=0.8" },
-      redirect: "follow",
-      signal: controller.signal,
-    });
-    clearTimeout(t);
-    if (!res.ok) return null;
-    const contentType = res.headers.get("content-type") || "image/jpeg";
-    // Reject SVGs — pdfkit can't embed them without conversion.
-    if (contentType.includes("svg")) return null;
-    const arrayBuffer = await res.arrayBuffer();
-    return { buffer: Buffer.from(arrayBuffer), contentType };
-  } catch {
-    return null;
+function toUnicodeSuperscript(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  let out = "";
+  for (const ch of trimmed) {
+    const mapped = SUPERSCRIPT_DIGITS[ch];
+    if (!mapped) return null;
+    out += mapped;
   }
+  return out;
 }
 
-/** Strip query string from a URL when matching file extensions. */
-function looksLikeSvg(url: string): boolean {
-  const path = url.split("?")[0].toLowerCase();
-  return path.endsWith(".svg");
-}
+/* ------------------------------------------------------------------ */
+/*  Build context                                                      */
+/* ------------------------------------------------------------------ */
 
-interface PdfBuildContext {
-  doc: PDFDocument.PDFDocument;
+type Doc = PDFKit.PDFDocument;
+
+interface Ctx {
+  doc: Doc;
+  fonts: FontSet;
+  /** Makes any string safe for the embedded font (see lib/fonts.ts). */
+  clean: (s: string) => string;
+  images: ImageLoader;
   article: ExtractedArticle;
-  /** Current Y cursor on the page. */
+  /** Current vertical cursor. */
   y: number;
-  /** Total page height for page-break math. */
+  /** Lowest y a block may occupy before a page break is needed. */
   pageBottom: number;
+  /** Outline (bookmark) parents, indexed by heading level. */
+  outlineStack: Array<{ level: number; item: PDFKit.PDFOutline }>;
+}
+
+/** Start a new page and reset the cursor. */
+function newPage(ctx: Ctx) {
+  ctx.doc.addPage();
+  ctx.y = MARGIN;
+}
+
+/** Ensure `needed` points of vertical space remain; page-break if not. */
+function ensureSpace(ctx: Ctx, needed: number) {
+  // Never break for something taller than a whole page — that block will
+  // flow across pages on its own.
+  const usable = ctx.pageBottom - MARGIN;
+  if (needed >= usable) return;
+  if (ctx.y + needed > ctx.pageBottom) newPage(ctx);
+}
+
+/** Font to use for a given bold/italic combination. */
+function styledFont(fonts: FontSet, bold?: boolean, italic?: boolean): string {
+  if (bold && italic) return fonts.boldItalic;
+  if (bold) return fonts.bold;
+  if (italic) return fonts.italic;
+  return fonts.body;
 }
 
 /**
- * Ensure there's at least `needed` points of vertical space left on the
- * current page; if not, add a new page and reset `y` to the top margin.
+ * Resolve the font for an inline run relative to a block's base font.
+ *
+ * A `<strong>` inside a blockquote (whose base font is italic) has to
+ * render bold-*italic*, not plain bold — so the base font's own style is
+ * folded into the run's style rather than replaced by it.
  */
-function ensureSpace(ctx: PdfBuildContext, needed: number) {
-  if (ctx.y + needed > ctx.pageBottom) {
-    ctx.doc.addPage();
-    ctx.y = MARGIN;
+function runFont(ctx: Ctx, baseFont: string, run: InlineRun): string {
+  const { fonts } = ctx;
+  if (baseFont === fonts.mono || baseFont === fonts.monoBold) {
+    return run.bold ? fonts.monoBold : fonts.mono;
   }
+  const baseItalic = baseFont === fonts.italic || baseFont === fonts.boldItalic;
+  const baseBold = baseFont === fonts.bold || baseFont === fonts.boldItalic;
+  return styledFont(ctx.fonts, run.bold || baseBold, run.italic || baseItalic);
 }
 
-function writeHeading(
-  ctx: PdfBuildContext,
-  text: string,
-  level: 1 | 2 | 3 | 4,
-  runs?: InlineRun[],
-) {
-  const sizes: Record<number, number> = { 1: 18, 2: 14, 3: 12, 4: 11 };
-  const size = sizes[level];
-  const spaceBefore = level === 1 ? 18 : level === 2 ? 14 : 10;
-  const spaceAfter = 6;
+/* ------------------------------------------------------------------ */
+/*  Inline runs                                                        */
+/* ------------------------------------------------------------------ */
 
-  // Measure heading height
-  const measureFont = FONT_NAMES.bodyBold;
-  const height = runs
-    ? measureRunsHeight(ctx, runs, {
-        width: CONTENT_WIDTH,
-        font: measureFont,
-        size,
-        lineGap: 2,
-        superscriptScale: 0.7,
-      })
-    : ctx.doc.heightOfString(text, {
-        width: CONTENT_WIDTH,
-        font: measureFont,
-        size,
-        lineGap: 2,
-      });
-
-  ensureSpace(ctx, spaceBefore + height + spaceAfter);
-  ctx.y += spaceBefore;
-  ctx.doc.font(measureFont).fontSize(size).fillColor("#111111");
-
-  if (runs && runs.length) {
-    renderRuns(ctx, runs, MARGIN, ctx.y, {
-      width: CONTENT_WIDTH,
-      align: "left",
-      lineGap: 2,
-      baseFont: measureFont,
-      baseSize: size,
-      baseColor: "#111111",
-      superscriptScale: 0.7,
-    });
-  } else {
-    ctx.doc.text(text, MARGIN, ctx.y, {
-      width: CONTENT_WIDTH,
-      align: "left",
-      lineGap: 2,
-    });
-  }
-  ctx.y += height + spaceAfter;
-  ctx.doc.font(FONT_NAMES.body).fillColor("#222222");
+interface InlineOpts {
+  width: number;
+  baseFont: string;
+  size: number;
+  color: string;
+  lineGap?: number;
+  align?: "left" | "center" | "right" | "justify";
+  /** Indent applied to wrapped lines only — used for list hanging indent. */
+  hangingIndent?: number;
 }
 
-function writeParagraph(ctx: PdfBuildContext, text: string, runs?: InlineRun[]) {
-  const size = 11;
-  const lineGap = 4;
-  const baseFont = FONT_NAMES.body;
-  const height = runs
-    ? measureRunsHeight(ctx, runs, {
-        width: CONTENT_WIDTH,
-        font: baseFont,
-        size,
-        lineGap,
-        superscriptScale: 0.65,
-      })
-    : ctx.doc.heightOfString(text, {
-        width: CONTENT_WIDTH,
-        font: baseFont,
-        size,
-        lineGap,
-      });
-  ensureSpace(ctx, height + 8);
-  ctx.y += 4;
-  ctx.doc.font(baseFont).fontSize(size).fillColor("#222222");
-  if (runs && runs.length) {
-    renderRuns(ctx, runs, MARGIN, ctx.y, {
-      width: CONTENT_WIDTH,
-      align: "left",
-      lineGap,
-      baseFont,
-      baseSize: size,
-      baseColor: "#222222",
-      superscriptScale: 0.65,
-    });
-  } else {
-    ctx.doc.text(text, MARGIN, ctx.y, {
-      width: CONTENT_WIDTH,
-      align: "left",
-      lineGap,
-    });
-  }
-  ctx.y += height + 4;
-}
-
-function writeQuote(ctx: PdfBuildContext, text: string, runs?: InlineRun[]) {
-  const size = 11;
-  const lineGap = 4;
-  const baseFont = FONT_NAMES.bodyItalic;
-  const quoteWidth = CONTENT_WIDTH - 24;
-  const height = runs
-    ? measureRunsHeight(ctx, runs, {
-        width: quoteWidth,
-        font: baseFont,
-        size,
-        lineGap,
-        superscriptScale: 0.65,
-      })
-    : ctx.doc.heightOfString(text, {
-        width: quoteWidth,
-        font: baseFont,
-        size,
-        lineGap,
-      });
-  ensureSpace(ctx, height + 16);
-  ctx.y += 8;
-  // Left border bar
-  ctx.doc
-    .rect(MARGIN, ctx.y, 3, height)
-    .fill("#888888")
-    .fillColor("#555555");
-  ctx.doc.font(baseFont).fontSize(size);
-  if (runs && runs.length) {
-    renderRuns(ctx, runs, MARGIN + 12, ctx.y, {
-      width: quoteWidth,
-      align: "left",
-      lineGap,
-      baseFont,
-      baseSize: size,
-      baseColor: "#555555",
-      superscriptScale: 0.65,
-    });
-  } else {
-    ctx.doc.text(text, MARGIN + 12, ctx.y, {
-      width: quoteWidth,
-      align: "left",
-      lineGap,
-    });
-  }
-  ctx.y += height + 12;
-  ctx.doc.font(FONT_NAMES.body).fillColor("#222222");
-}
-
-/**
- * Render a list with proper support for nested sub-bullets.
- *
- * Each item gets its own line at the current nesting level. Sub-items
- * are rendered with increasing left indentation (INDENT_PER_LEVEL per
- * level) and a different bullet glyph per depth:
- *
- *   Level 0 (•):   • Top-level item
- *   Level 1 (○):      ○ Sub-item
- *   Level 2 (▪):        ▪ Sub-sub-item
- *   Level 3 (–):          – Deeper item
- *
- * For ordered lists, the glyph is "N." at level 0, "a.", "b." at level 1
- * (restarting per parent), "i.", "ii." at level 2, and "•" beyond.
- *
- * Long items wrap correctly with hanging indentation — the bullet glyph
- * is drawn at the item's left edge and the text is placed at
- * `bulletWidth` offset. Wrapped lines align under the text, not under
- * the bullet, which is the standard typographic convention.
- */
-function writeList(
-  ctx: PdfBuildContext,
-  items: ListItem[],
-  ordered: boolean,
-) {
-  const size = 11;
-  const lineGap = 3;
-  const INDENT_PER_LEVEL = 16; // pts of left indentation per nesting level
-  const BULLET_WIDTH = 18; // pts of space reserved for the bullet glyph
-  const baseFont = FONT_NAMES.body;
-  const baseColor = "#222222";
-  ctx.doc.fontSize(size).font(baseFont).fillColor(baseColor);
-  ctx.y += 4;
-
-  /**
-   * Render a single list item with the given depth. Recursively renders
-   * the item's children at depth + 1.
-   */
-  const renderItem = (item: ListItem, depth: number, index: number) => {
-    const leftPad = MARGIN + depth * INDENT_PER_LEVEL;
-    const maxWidth = CONTENT_WIDTH - depth * INDENT_PER_LEVEL;
-    const bullet = getBulletGlyph(ordered, depth, index);
-
-    // Measure the item's text height (including wrapped lines).
-    const textWidth = maxWidth - BULLET_WIDTH;
-    const itemRuns = item.runs && item.runs.length ? item.runs : [{ text: item.text }];
-    const itemHeight = measureRunsHeight(ctx, itemRuns, {
-      width: textWidth,
-      font: baseFont,
-      size,
-      lineGap,
-      superscriptScale: 0.65,
-    });
-
-    // If the item would overflow the page, start a new page.
-    ensureSpace(ctx, itemHeight + 4);
-
-    // Draw the bullet glyph (or number) at the left edge.
-    ctx.doc
-      .font(FONT_NAMES.bodyBold)
-      .fontSize(size)
-      .fillColor(baseColor)
-      .text(bullet, leftPad, ctx.y, {
-        width: BULLET_WIDTH,
-        align: "left",
-      });
-
-    // Draw the item's text at the bullet offset, with hanging indent
-    // so wrapped lines align under the text (not under the bullet).
-    ctx.doc.font(baseFont).fontSize(size).fillColor(baseColor);
-    renderRuns(ctx, itemRuns, leftPad + BULLET_WIDTH, ctx.y, {
-      width: textWidth,
-      align: "left",
-      lineGap,
-      baseFont,
-      baseSize: size,
-      baseColor,
-      superscriptScale: 0.65,
-      // Hanging indent: lines after the first align under the start of text
-      hangingIndent: BULLET_WIDTH,
-    });
-
-    ctx.y += itemHeight + 3;
-
-    // Render children at depth + 1.
-    if (item.children && item.children.length) {
-      for (let i = 0; i < item.children.length; i++) {
-        renderItem(item.children[i], depth + 1, i);
+/** Prepare runs for drawing: sanitise text, fold superscripts, drop empties. */
+function prepareRuns(ctx: Ctx, runs: InlineRun[]): InlineRun[] {
+  const out: InlineRun[] = [];
+  for (const run of runs) {
+    let text = ctx.clean(run.text);
+    if (!text) continue;
+    let superscript = run.superscript;
+    if (superscript) {
+      const unicode = toUnicodeSuperscript(text);
+      if (unicode) {
+        text = unicode;
+        superscript = false; // now rendered by the glyphs themselves
       }
     }
-  };
-
-  for (let i = 0; i < items.length; i++) {
-    renderItem(items[i], 0, i);
+    out.push({ ...run, text, superscript });
   }
-  ctx.y += 4;
+  return out;
 }
 
 /**
- * Bullet glyph for a given nesting depth and index. Uses different
- * glyphs per level for unordered lists and numeric/alpha/roman for
- * ordered lists.
+ * Measure how tall `runs` will be at `width`.
+ *
+ * This is only used to decide page breaks *before* drawing; the real
+ * cursor position always comes from `doc.y` afterwards, so a small
+ * error here costs a slightly early page break, never overlapping text.
+ * (The previous version trusted the estimate as the cursor, which is
+ * why mixed-weight paragraphs drifted and eventually collided.)
  */
-function getBulletGlyph(ordered: boolean, depth: number, index: number): string {
+function measureRuns(ctx: Ctx, runs: InlineRun[], opts: InlineOpts): number {
+  const { doc } = ctx;
+  const text = runs.map((r) => r.text).join("");
+  if (!text) return 0;
+  // Measure with the widest style present so the estimate errs high.
+  const hasBold = runs.some((r) => r.bold);
+  const font = hasBold ? runFont(ctx, opts.baseFont, { text: "", bold: true }) : opts.baseFont;
+  doc.font(font).fontSize(opts.size);
+  return doc.heightOfString(text, {
+    width: opts.width,
+    lineGap: opts.lineGap ?? 0,
+  });
+}
+
+/**
+ * Draw a sequence of inline runs starting at (x, y) and return the y
+ * position immediately below the last line.
+ *
+ * pdfkit has no inline styling within one `.text()` call, so mixed
+ * bold/italic/link text is drawn as a chain of `{ continued: true }`
+ * calls with the font switched between them.
+ *
+ * The LAST fragment must be written with `continued: false`. Closing the
+ * chain with a separate empty `text("")` instead leaves `doc.y` at the
+ * top of the final line rather than below it — every block then started
+ * one line too high and its first line collided with the previous
+ * block's last line.
+ */
+function drawRuns(ctx: Ctx, runs: InlineRun[], x: number, y: number, opts: InlineOpts): number {
+  const { doc } = ctx;
+  const prepared = runs.filter((r) => r.text.length > 0);
+  if (!prepared.length) return y;
+
+  const lineGap = opts.lineGap ?? 0;
+
+  prepared.forEach((run, index) => {
+    const font = runFont(ctx, opts.baseFont, run);
+    const size = run.superscript ? opts.size * 0.72 : opts.size;
+    const color = run.link ? COLOR.link : opts.color;
+
+    const textOpts: PDFKit.Mixins.TextOptions = {
+      width: opts.width,
+      align: opts.align ?? "left",
+      lineGap,
+      continued: index < prepared.length - 1,
+      link: run.link,
+    };
+    // pdfkit's `indent` shifts wrapped lines only, which is exactly the
+    // hanging indent a list item needs. It must be set on the first
+    // segment of the chain.
+    if (index === 0 && opts.hangingIndent) {
+      (textOpts as Record<string, unknown>).indent = opts.hangingIndent;
+    }
+
+    doc.font(font).fontSize(size).fillColor(color);
+    if (index === 0) {
+      doc.text(run.text, x, y, textOpts);
+    } else {
+      doc.text(run.text, textOpts);
+    }
+  });
+
+  doc.font(opts.baseFont).fontSize(opts.size).fillColor(opts.color);
+  return doc.y;
+}
+
+/** Draw plain text (no inline styling) and return the y below it. */
+function drawText(
+  ctx: Ctx,
+  text: string,
+  x: number,
+  y: number,
+  opts: InlineOpts,
+): number {
+  return drawRuns(ctx, [{ text }], x, y, opts);
+}
+
+/** Runs for a block: use structured runs when present, else the text. */
+function blockRuns(ctx: Ctx, text: string, runs?: InlineRun[]): InlineRun[] {
+  if (runs && runs.length) return prepareRuns(ctx, runs);
+  const cleaned = ctx.clean(text);
+  return cleaned ? [{ text: cleaned }] : [];
+}
+
+/* ------------------------------------------------------------------ */
+/*  Block renderers                                                    */
+/* ------------------------------------------------------------------ */
+
+function writeHeading(ctx: Ctx, text: string, level: 1 | 2 | 3 | 4, runs?: InlineRun[]) {
+  const prepared = blockRuns(ctx, text, runs);
+  if (!prepared.length) return;
+
+  const size = level === 1 ? TYPE.h1 : level === 2 ? TYPE.h2 : level === 3 ? TYPE.h3 : TYPE.h4;
+  const spaceBefore = level === 1 ? 20 : level === 2 ? 16 : 12;
+  const spaceAfter = level <= 2 ? 8 : 6;
+
+  const opts: InlineOpts = {
+    width: CONTENT_WIDTH,
+    baseFont: ctx.fonts.bold,
+    size,
+    color: COLOR.heading,
+    lineGap: 2,
+  };
+  const height = measureRuns(ctx, prepared, opts);
+
+  // Orphan control: a heading must be followed by at least two lines of
+  // text on the same page, otherwise it gets pushed to the next one.
+  const orphanGuard = size * 2.4;
+  ensureSpace(ctx, spaceBefore + height + spaceAfter + orphanGuard);
+
+  ctx.y += spaceBefore;
+  addOutlineItem(ctx, level, prepared.map((r) => r.text).join(""));
+  ctx.y = drawRuns(ctx, prepared, MARGIN, ctx.y, opts) + spaceAfter;
+}
+
+/** Add a PDF bookmark so long articles are navigable in any viewer. */
+function addOutlineItem(ctx: Ctx, level: number, title: string) {
+  const label = title.trim().slice(0, 120);
+  if (!label) return;
+  try {
+    while (
+      ctx.outlineStack.length &&
+      ctx.outlineStack[ctx.outlineStack.length - 1].level >= level
+    ) {
+      ctx.outlineStack.pop();
+    }
+    const parent = ctx.outlineStack.length
+      ? ctx.outlineStack[ctx.outlineStack.length - 1].item
+      : ctx.doc.outline;
+    const item = parent.addItem(label, { expanded: false });
+    ctx.outlineStack.push({ level, item });
+  } catch {
+    /* bookmarks are a nicety — never fail a document over one */
+  }
+}
+
+function writeParagraph(ctx: Ctx, text: string, runs?: InlineRun[]) {
+  const prepared = blockRuns(ctx, text, runs);
+  if (!prepared.length) return;
+
+  const opts: InlineOpts = {
+    width: CONTENT_WIDTH,
+    baseFont: ctx.fonts.body,
+    size: TYPE.body,
+    color: COLOR.ink,
+    lineGap: 3.5,
+  };
+  // Keep at least two lines together at a page boundary.
+  ensureSpace(ctx, Math.min(measureRuns(ctx, prepared, opts), TYPE.body * 2.8));
+  ctx.y = drawRuns(ctx, prepared, MARGIN, ctx.y, opts) + 9;
+}
+
+function writeQuote(ctx: Ctx, text: string, runs?: InlineRun[]) {
+  const prepared = blockRuns(ctx, text, runs);
+  if (!prepared.length) return;
+
+  const indent = 16;
+  const opts: InlineOpts = {
+    width: CONTENT_WIDTH - indent - 8,
+    baseFont: ctx.fonts.italic,
+    size: TYPE.quote,
+    color: COLOR.quote,
+    lineGap: 3.5,
+  };
+
+  ensureSpace(ctx, Math.min(measureRuns(ctx, prepared, opts) + 16, TYPE.quote * 3.5));
+  ctx.y += 8;
+
+  const startPage = pageIndex(ctx);
+  const startY = ctx.y;
+  const endY = drawRuns(ctx, prepared, MARGIN + indent, ctx.y, opts);
+
+  // The accent bar is drawn after the text so its height matches what was
+  // actually laid out. If the quote flowed onto another page, only bar
+  // the final page's portion rather than drawing a bar of the wrong length.
+  const barTop = pageIndex(ctx) === startPage ? startY : MARGIN;
+  if (endY > barTop) {
+    ctx.doc.save().rect(MARGIN, barTop, 2.5, endY - barTop).fill(COLOR.quoteBar).restore();
+  }
+
+  ctx.y = endY + 12;
+}
+
+/**
+ * Render a (possibly nested) list.
+ *
+ * Level 0 uses •, level 1 ○, level 2 ▪, deeper levels –. Ordered lists
+ * count 1. / a. / i. per level, restarting inside each parent. Wrapped
+ * lines align under the item text rather than under the marker.
+ *
+ * The marker column is sized to the widest marker in each sibling group,
+ * so a 249-entry reference list gets a column wide enough for "249."
+ * instead of wrapping the number onto a second line.
+ */
+function writeList(ctx: Ctx, items: ListItem[], ordered: boolean, start = 1) {
+  const INDENT = 18;
+
+  ctx.y += 4;
+
+  /** Width of the marker column for one group of sibling items. */
+  const columnWidth = (
+    listOrdered: boolean,
+    depth: number,
+    count: number,
+    firstIndex: number,
+  ): number => {
+    ctx.doc.font(ctx.fonts.body).fontSize(TYPE.list);
+    // Markers grow monotonically, so the first and last bound the group.
+    const widest = Math.max(
+      ctx.doc.widthOfString(markerFor(listOrdered, depth, firstIndex)),
+      ctx.doc.widthOfString(markerFor(listOrdered, depth, firstIndex + count - 1)),
+    );
+    return Math.max(16, Math.min(widest + 8, 48));
+  };
+
+  const renderItem = (
+    item: ListItem,
+    depth: number,
+    index: number,
+    listOrdered: boolean,
+    markerWidth: number,
+  ) => {
+    const left = MARGIN + depth * INDENT;
+    const textWidth = CONTENT_WIDTH - depth * INDENT - markerWidth;
+    const marker = ctx.clean(markerFor(listOrdered, depth, index));
+
+    const prepared = blockRuns(ctx, item.text, item.runs);
+    const opts: InlineOpts = {
+      width: textWidth,
+      baseFont: ctx.fonts.body,
+      size: TYPE.list,
+      color: COLOR.ink,
+      lineGap: 2.5,
+    };
+
+    if (prepared.length) {
+      ensureSpace(ctx, Math.min(measureRuns(ctx, prepared, opts), TYPE.list * 2.6));
+
+      // The marker is placed by hand rather than with a width + align:
+      // pdfkit still wraps inside a too-narrow box even with
+      // `lineBreak: false`, which is what split "131." across two lines.
+      ctx.doc.font(ctx.fonts.body).fontSize(TYPE.list).fillColor(COLOR.muted);
+      const markerX = listOrdered
+        ? left + markerWidth - 6 - ctx.doc.widthOfString(marker)
+        : left;
+      ctx.doc.text(marker, markerX, ctx.y, { lineBreak: false });
+
+      // Draw the item text; the marker must not move the shared cursor.
+      ctx.y = drawRuns(ctx, prepared, left + markerWidth, ctx.y, opts) + 4;
+    }
+
+    if (item.children?.length) {
+      const childOrdered = item.childrenOrdered ?? false;
+      const childWidth = columnWidth(childOrdered, depth + 1, item.children.length, 0);
+      item.children.forEach((child, i) =>
+        renderItem(child, depth + 1, i, childOrdered, childWidth),
+      );
+    }
+  };
+
+  const width = columnWidth(ordered, 0, items.length, start - 1);
+  items.forEach((item, i) => renderItem(item, 0, i + start - 1, ordered, width));
+  ctx.y += 6;
+}
+
+function markerFor(ordered: boolean, depth: number, index: number): string {
   if (ordered) {
-    if (depth === 0) return `${index + 1}.`;
-    if (depth === 1) return `${String.fromCharCode(97 + (index % 26))}.`; // a., b., c., ...
-    if (depth === 2) return `${toRoman(index + 1)}.`; // i., ii., iii., ...
+    if (depth === 1) return `${String.fromCharCode(97 + (index % 26))}.`;
+    if (depth === 2) return `${toRoman(index + 1)}.`;
     return `${index + 1}.`;
   }
-  // Unordered: cycle through glyphs per level
   const glyphs = ["•", "○", "▪", "–", "·"];
   return glyphs[Math.min(depth, glyphs.length - 1)];
 }
 
-/** Convert an integer to lowercase Roman numerals (max ~3999). */
+/** Lowercase Roman numerals (values up to 3999). */
 function toRoman(num: number): string {
-  const vals: [number, string][] = [
+  const table: [number, string][] = [
     [1000, "m"], [900, "cm"], [500, "d"], [400, "cd"],
     [100, "c"], [90, "xc"], [50, "l"], [40, "xl"],
     [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"],
   ];
   let out = "";
-  for (const [v, s] of vals) {
-    while (num >= v) {
-      out += s;
-      num -= v;
+  let n = num;
+  for (const [value, numeral] of table) {
+    while (n >= value) {
+      out += numeral;
+      n -= value;
     }
   }
   return out;
 }
 
 /**
- * Render a table. We compute column widths proportional to the longest
- * cell text in each column (capped so the table fits inside the content
- * width). Header cells render bold with a light gray background; body
- * cells render normally. Each row's height is the tallest cell.
+ * Render a table with proportional column widths, a shaded header, and a
+ * header row that repeats when the table spans a page break.
  */
-function writeTable(
-  ctx: PdfBuildContext,
-  rows: { cells: { text: string; runs?: InlineRun[]; header?: boolean }[] }[],
-  caption?: string,
-) {
-  const size = 9.5;
-  const lineGap = 2;
-  const cellPaddingX = 6;
-  const cellPaddingY = 4;
-  const minColWidth = 40;
-  const maxColWidth = CONTENT_WIDTH * 0.5;
-
+function writeTable(ctx: Ctx, rows: TableRow[], caption?: string) {
   if (!rows.length) return;
 
-  // Determine column count from the widest row.
-  const colCount = rows.reduce((m, r) => Math.max(m, r.cells.length), 0);
+  const { doc } = ctx;
+  const padX = 6;
+  const padY = 5;
+  const minCol = 42;
+
+  const colCount = rows.reduce((max, r) => Math.max(max, r.cells.length), 0);
   if (!colCount) return;
 
-  // Measure each column's "natural" width = longest cell text width.
-  const colWidths: number[] = new Array(colCount).fill(minColWidth);
-  ctx.doc.fontSize(size).font(FONT_NAMES.body);
+  // Natural width per column = its widest single line, capped so no one
+  // column can swallow the table.
+  const widths = new Array<number>(colCount).fill(minCol);
+  doc.font(ctx.fonts.body).fontSize(TYPE.table);
   for (const row of rows) {
-    row.cells.forEach((cell, ci) => {
-      if (ci >= colCount) return;
-      const text = cell.runs ? cell.runs.map((r) => r.text).join("") : cell.text;
-      const lines = text.split("\n");
-      for (const line of lines) {
-        const w = ctx.doc.widthOfString(line, { font: FONT_NAMES.body, size });
-        if (w > colWidths[ci]) colWidths[ci] = w;
+    for (let ci = 0; ci < colCount; ci++) {
+      const cell = row.cells[ci];
+      if (!cell) continue;
+      doc.font(cell.header ? ctx.fonts.bold : ctx.fonts.body).fontSize(TYPE.table);
+      const text = ctx.clean(cell.runs?.map((r) => r.text).join("") ?? cell.text);
+      for (const line of text.split("\n")) {
+        const w = doc.widthOfString(line) + padX * 2;
+        if (w > widths[ci]) widths[ci] = w;
       }
-    });
-  }
-  // Cap each column to maxColWidth and add padding.
-  for (let i = 0; i < colWidths.length; i++) {
-    colWidths[i] = Math.min(colWidths[i] + cellPaddingX * 2, maxColWidth);
-  }
-  // Scale columns to fit within CONTENT_WIDTH proportionally.
-  const totalWidth = colWidths.reduce((a, b) => a + b, 0);
-  if (totalWidth > CONTENT_WIDTH) {
-    const scale = CONTENT_WIDTH / totalWidth;
-    for (let i = 0; i < colWidths.length; i++) {
-      colWidths[i] = Math.max(minColWidth, colWidths[i] * scale);
     }
   }
+  const maxCol = CONTENT_WIDTH * 0.55;
+  for (let i = 0; i < colCount; i++) widths[i] = Math.min(widths[i], maxCol);
 
-  // Optional caption above the table
+  // Scale to exactly the content width so the table is always flush.
+  const total = widths.reduce((a, b) => a + b, 0);
+  const scale = CONTENT_WIDTH / total;
+  for (let i = 0; i < colCount; i++) widths[i] = widths[i] * scale;
+
   if (caption) {
-    const capH = ctx.doc
-      .font(FONT_NAMES.bodyItalic)
-      .fontSize(9)
-      .heightOfString(caption, { width: CONTENT_WIDTH, font: FONT_NAMES.bodyItalic, size: 9 });
-    ensureSpace(ctx, capH + 6);
-    ctx.doc
-      .font(FONT_NAMES.bodyItalic)
-      .fontSize(9)
-      .fillColor("#666666")
-      .text(caption, MARGIN, ctx.y, { width: CONTENT_WIDTH, align: "left" });
-    ctx.y += capH + 4;
-  }
-
-  // Draw each row.
-  for (const row of rows) {
-    // Compute row height = max cell height
-    let rowHeight = 0;
-    for (let ci = 0; ci < colCount; ci++) {
-      const cell = row.cells[ci] || { text: "" };
-      const cellWidth = colWidths[ci] - cellPaddingX * 2;
-      const text = cell.runs ? cell.runs.map((r) => r.text).join("") : cell.text;
-      const h = ctx.doc.heightOfString(text, {
-        width: cellWidth,
-        font: cell.header ? FONT_NAMES.bodyBold : FONT_NAMES.body,
-        size,
-        lineGap,
-      });
-      if (h > rowHeight) rowHeight = h;
-    }
-    rowHeight += cellPaddingY * 2;
-
-    ensureSpace(ctx, rowHeight + 1);
-
-    // Header row: draw light gray background.
-    const isHeaderRow = row.cells.every((c) => c.header);
-    if (isHeaderRow) {
-      ctx.doc
-        .rect(MARGIN, ctx.y, colWidths.reduce((a, b) => a + b, 0), rowHeight)
-        .fill("#f3f4f6")
-        .fillColor("#1f2937");
-    }
-
-    // Draw cell borders (light gray lines)
-    let xCursor = MARGIN;
-    for (let ci = 0; ci < colCount; ci++) {
-      const w = colWidths[ci];
-      ctx.doc
-        .rect(xCursor, ctx.y, w, rowHeight)
-        .strokeColor("#d1d5db")
-        .lineWidth(0.4)
-        .stroke();
-      const cell = row.cells[ci] || { text: "" };
-      const cellFont = cell.header ? FONT_NAMES.bodyBold : FONT_NAMES.body;
-      const text = cell.runs ? cell.runs.map((r) => r.text).join("") : cell.text;
-      ctx.doc
-        .font(cellFont)
-        .fontSize(size)
-        .fillColor(cell.header ? "#111111" : "#1f2937")
-        .text(text, xCursor + cellPaddingX, ctx.y + cellPaddingY, {
-          width: w - cellPaddingX * 2,
-          align: "left",
-          lineGap,
-        });
-      xCursor += w;
-    }
-    ctx.y += rowHeight;
-  }
-  ctx.y += 6;
-  ctx.doc.font(FONT_NAMES.body).fillColor("#222222");
-}
-
-/* ------------------------------------------------------------------ */
-/*  Inline run rendering with mixed styling                            */
-/* ------------------------------------------------------------------ */
-
-/**
- * Render a sequence of inline runs at (x, y) with mixed bold/italic/
- * superscript styling and optional clickable links.
- *
- * pdfkit doesn't support inline styling in a single `.text()` call. The
- * workaround is to use `{ continued: true }` and switch fonts between
- * consecutive text runs. After the last run, we issue a final
- * `.text("", x, y, { width, ... })` to reset the cursor.
- *
- * For superscript runs, we reduce the font size by `superscriptScale`
- * (e.g., 0.65) and offset the baseline upward by ~30% of the base size.
- *
- * The `hangingIndent` option, when set, indents wrapped lines (lines
- * after the first) by that many points. Used for list items so wrapped
- * text aligns under the start of the item rather than under the bullet.
- */
-function renderRuns(
-  ctx: PdfBuildContext,
-  runs: InlineRun[],
-  x: number,
-  y: number,
-  opts: {
-    width: number;
-    align?: "left" | "center" | "right";
-    lineGap?: number;
-    baseFont: string;
-    baseSize: number;
-    baseColor: string;
-    superscriptScale: number;
-    hangingIndent?: number;
-  },
-) {
-  const {
-    width,
-    align = "left",
-    lineGap = 0,
-    baseFont,
-    baseSize,
-    baseColor,
-    superscriptScale,
-    hangingIndent = 0,
-  } = opts;
-
-  // pdfkit uses `continued: true` to chain text runs with mixed styling.
-  // The first call positions the text; subsequent calls append inline.
-  // We split each run on newlines so that "\n" inside a run starts a
-  // new line (pdfkit treats "\n" as a line break in continued mode too).
-  let isFirst = true;
-  for (const run of runs) {
-    if (!run.text) continue;
-    // Build the font name for this run, derived from the base font
-    // (so quote blocks correctly render their bold variants in italic).
-    const font = baseFontFamilyFor(baseFont, run.bold, run.italic);
-    const size = run.superscript ? baseSize * superscriptScale : baseSize;
-    const yOffset = run.superscript ? -baseSize * 0.3 : 0;
-    const color = baseColor;
-
-    // If the run is a link, render in blue.
-    const linkColor = run.link ? "#2563eb" : color;
-
-    // pdfkit needs us to position the FIRST run; subsequent runs continue
-    // from the previous. Newlines within a run will be respected.
-    const textOpts: PDFDocument.PDFOptions = {
-      width,
-      align,
-      lineGap,
-      continued: true,
-      link: run.link || undefined,
+    const capOpts: InlineOpts = {
+      width: CONTENT_WIDTH,
+      baseFont: ctx.fonts.italic,
+      size: TYPE.caption,
+      color: COLOR.muted,
+      lineGap: 1,
     };
-    // For hanging indent, we set indent (subsequent lines) only on the
-    // first run — but pdfkit doesn't have a hanging-indent option per se.
-    // We achieve hanging indent via `indent` on the text options, which
-    // shifts wrapped lines. (NOTE: pdfkit's `indent` only applies to
-    // wrapped lines, NOT to the first line — exactly what we want for
-    // a hanging indent.)
-    if (isFirst && hangingIndent > 0) {
-      (textOpts as Record<string, unknown>).indent = hangingIndent;
+    ensureSpace(ctx, TYPE.caption * 2 + 40);
+    ctx.y = drawText(ctx, caption, MARGIN, ctx.y, capOpts) + 4;
+  }
+
+  const headerRows = rows.filter((r) => r.cells.length && r.cells.every((c) => c.header));
+  const headerRow = rows[0] && headerRows.includes(rows[0]) ? rows[0] : null;
+
+  const drawRow = (row: TableRow): void => {
+    // Row height = tallest cell.
+    let height = 0;
+    for (let ci = 0; ci < colCount; ci++) {
+      const cell = row.cells[ci];
+      const text = ctx.clean(cell?.runs?.map((r) => r.text).join("") ?? cell?.text ?? "");
+      doc.font(cell?.header ? ctx.fonts.bold : ctx.fonts.body).fontSize(TYPE.table);
+      const h = text
+        ? doc.heightOfString(text, { width: widths[ci] - padX * 2, lineGap: 1.5 })
+        : 0;
+      if (h > height) height = h;
+    }
+    height += padY * 2;
+
+    // `ctx.y > MARGIN` also guards the recursion below: on a fresh page a
+    // row that is somehow taller than the page must be drawn anyway
+    // rather than triggering an endless run of page breaks.
+    if (ctx.y + height > ctx.pageBottom && ctx.y > MARGIN) {
+      newPage(ctx);
+      // Repeat the header so a split table stays readable.
+      if (headerRow && row !== headerRow) drawRow(headerRow);
     }
 
-    if (isFirst) {
-      ctx.doc
-        .font(font)
-        .fontSize(size)
-        .fillColor(linkColor)
-        .text(run.text, x, y + yOffset, textOpts);
-      isFirst = false;
-    } else {
-      ctx.doc
-        .font(font)
-        .fontSize(size)
-        .fillColor(linkColor)
-        .text(run.text, textOpts);
+    const isHeader = row.cells.length > 0 && row.cells.every((c) => c.header);
+    if (isHeader) {
+      doc.save().rect(MARGIN, ctx.y, CONTENT_WIDTH, height).fill(COLOR.tableHeadBg).restore();
     }
-  }
-  // Final call to close out the continued chain
-  ctx.doc
-    .font(baseFont)
-    .fontSize(baseSize)
-    .fillColor(baseColor)
-    .text("", { continued: false });
+
+    let x = MARGIN;
+    for (let ci = 0; ci < colCount; ci++) {
+      const w = widths[ci];
+      doc
+        .save()
+        .rect(x, ctx.y, w, height)
+        .strokeColor(COLOR.tableRule)
+        .lineWidth(0.5)
+        .stroke()
+        .restore();
+
+      const cell = row.cells[ci];
+      if (cell) {
+        const runs = blockRuns(ctx, cell.text, cell.runs);
+        if (runs.length) {
+          drawRuns(ctx, runs, x + padX, ctx.y + padY, {
+            width: w - padX * 2,
+            baseFont: cell.header ? ctx.fonts.bold : ctx.fonts.body,
+            size: TYPE.table,
+            color: cell.header ? COLOR.heading : COLOR.ink,
+            lineGap: 1.5,
+          });
+        }
+      }
+      x += w;
+    }
+    ctx.y += height;
+  };
+
+  ctx.y += 6;
+  for (const row of rows) drawRow(row);
+  ctx.y += 10;
 }
 
 /**
- * Measure the height of a sequence of inline runs. Used to compute
- * page-break math before we render.
+ * Render a code block.
  *
- * The simplest reliable approximation is to concatenate the run texts
- * (applying superscript shrink only affects width, not line count) and
- * ask pdfkit for the height. Superscripts are shorter than the line
- * height so the approximation slightly overestimates — which is safe
- * for page-break purposes.
+ * Lines are wrapped and paginated by hand: pdfkit's own wrapping would
+ * happily run a long listing off the bottom of the page, and the shaded
+ * panel has to be painted *before* the text of each page-segment so it
+ * sits behind the code rather than over it.
  */
-function measureRunsHeight(
-  ctx: PdfBuildContext,
-  runs: InlineRun[],
-  opts: {
-    width: number;
-    font: string;
-    size: number;
-    lineGap?: number;
-    superscriptScale: number;
-  },
-): number {
-  const { width, font, size, lineGap = 0, superscriptScale } = opts;
-  const fullText = runs.map((r) => r.text).join("");
-  // Approximate height: use pdfkit's heightOfString on the full text.
-  // This won't account for the smaller superscript font, but the
-  // approximation is conservative (slight overestimate).
-  return ctx.doc.heightOfString(fullText, {
-    width,
-    font,
-    size,
-    lineGap,
-  });
-}
+function writeCode(ctx: Ctx, text: string) {
+  const { doc } = ctx;
+  const cleaned = ctx.clean(text).replace(/\s+$/, "");
+  if (!cleaned) return;
 
-function writeCode(ctx: PdfBuildContext, text: string) {
-  const size = 9.5;
-  const lineGap = 2;
-  ctx.doc.fontSize(size).font(FONT_NAMES.mono).fillColor("#1f2937");
-  const height = ctx.doc.heightOfString(text, {
-    width: CONTENT_WIDTH - 16,
-    font: FONT_NAMES.mono,
-    size,
-    lineGap,
-  });
-  ensureSpace(ctx, height + 12);
-  ctx.y += 6;
-  ctx.doc
-    .rect(MARGIN, ctx.y, CONTENT_WIDTH, height + 8)
-    .fill("#f3f4f6")
-    .fillColor("#1f2937");
-  ctx.doc.text(text, MARGIN + 8, ctx.y + 4, {
-    width: CONTENT_WIDTH - 16,
-    align: "left",
-    lineGap,
-  });
-  ctx.y += height + 12;
-  ctx.doc.font(FONT_NAMES.body).fillColor("#222222");
-}
+  const innerWidth = CONTENT_WIDTH - 20;
+  doc.font(ctx.fonts.mono).fontSize(TYPE.code);
+  const lineHeight = doc.currentLineHeight(true) + 1.5;
 
-function writeNote(ctx: PdfBuildContext, text: string) {
-  const size = 10;
-  const lineGap = 3;
-  ctx.doc.fontSize(size).font(FONT_NAMES.bodyItalic).fillColor("#7c5b00");
-  const height = ctx.doc.heightOfString(text, {
-    width: CONTENT_WIDTH - 16,
-    font: FONT_NAMES.bodyItalic,
-    size,
-    lineGap,
-  });
-  ensureSpace(ctx, height + 12);
-  ctx.y += 6;
-  ctx.doc
-    .rect(MARGIN, ctx.y, CONTENT_WIDTH, height + 8)
-    .fill("#fff7e0")
-    .fillColor("#7c5b00");
-  ctx.doc.text(text, MARGIN + 8, ctx.y + 4, {
-    width: CONTENT_WIDTH - 16,
-    align: "left",
-    lineGap,
-  });
-  ctx.y += height + 12;
-  ctx.doc.font(FONT_NAMES.body).fillColor("#222222");
-}
+  // Wrap first so we know exactly how many rendered lines there will be.
+  const lines: string[] = [];
+  for (const raw of cleaned.split("\n")) {
+    let current = raw.replace(/\t/g, "    ");
+    if (!current) {
+      lines.push("");
+      continue;
+    }
+    while (doc.widthOfString(current) > innerWidth && current.length > 1) {
+      let cut = current.length;
+      while (cut > 1 && doc.widthOfString(current.slice(0, cut)) > innerWidth) cut--;
+      const space = current.lastIndexOf(" ", cut);
+      const at = space > cut * 0.5 ? space : cut;
+      lines.push(current.slice(0, at));
+      current = current.slice(at).replace(/^ +/, "");
+    }
+    lines.push(current);
+  }
 
-function writeDivider(ctx: PdfBuildContext) {
-  ensureSpace(ctx, 16);
   ctx.y += 8;
-  ctx.doc
-    .moveTo(MARGIN, ctx.y)
-    .lineTo(MARGIN + CONTENT_WIDTH, ctx.y)
-    .strokeColor("#cccccc")
-    .lineWidth(0.5)
-    .stroke();
-  ctx.y += 8;
+  ensureSpace(ctx, lineHeight * 2 + 20);
+
+  let index = 0;
+  while (index < lines.length) {
+    const room = Math.max(1, Math.floor((ctx.pageBottom - ctx.y - 12) / lineHeight));
+    const take = Math.min(room, lines.length - index);
+    const panelHeight = take * lineHeight + 12;
+
+    doc
+      .save()
+      .roundedRect(MARGIN, ctx.y, CONTENT_WIDTH, panelHeight, 3)
+      .fill(COLOR.codeBg)
+      .restore();
+
+    let lineY = ctx.y + 6;
+    for (let i = 0; i < take; i++) {
+      doc
+        .font(ctx.fonts.mono)
+        .fontSize(TYPE.code)
+        .fillColor(COLOR.ink)
+        .text(lines[index + i], MARGIN + 10, lineY, { width: innerWidth, lineBreak: false });
+      lineY += lineHeight;
+    }
+
+    ctx.y += panelHeight;
+    index += take;
+    if (index < lines.length) newPage(ctx);
+  }
+
+  ctx.y += 10;
 }
+
+function writeNote(ctx: Ctx, text: string) {
+  const cleaned = ctx.clean(text);
+  if (!cleaned) return;
+
+  const { doc } = ctx;
+  const opts: InlineOpts = {
+    width: CONTENT_WIDTH - 24,
+    baseFont: ctx.fonts.italic,
+    size: 9.5,
+    color: COLOR.noteInk,
+    lineGap: 2.5,
+  };
+
+  const height = measureRuns(ctx, [{ text: cleaned }], opts);
+  ensureSpace(ctx, height + 24);
+  ctx.y += 8;
+
+  doc
+    .save()
+    .roundedRect(MARGIN, ctx.y, CONTENT_WIDTH, height + 16, 3)
+    .fillAndStroke(COLOR.noteBg, COLOR.noteBorder)
+    .restore();
+
+  drawText(ctx, cleaned, MARGIN + 12, ctx.y + 8, opts);
+  ctx.y += height + 16 + 10;
+}
+
+function writeDivider(ctx: Ctx) {
+  ensureSpace(ctx, 24);
+  ctx.y += 10;
+  ctx.doc
+    .save()
+    .moveTo(MARGIN + CONTENT_WIDTH * 0.3, ctx.y)
+    .lineTo(MARGIN + CONTENT_WIDTH * 0.7, ctx.y)
+    .strokeColor(COLOR.rule)
+    .lineWidth(1)
+    .stroke()
+    .restore();
+  ctx.y += 12;
+}
+
+/** Tallness at which an image is treated as a figure to be given its own
+ *  space rather than something that flows with the text. */
+const TALL_IMAGE_RATIO = 1.4;
+
+/** Never cut one image into more than this many pages. */
+const MAX_IMAGE_SLICES = 10;
 
 async function writeImage(
-  ctx: PdfBuildContext,
+  ctx: Ctx,
   url: string,
   caption?: string,
   alt?: string,
+  maxHeightRatio = 0.62,
+  fallbackUrl?: string,
 ) {
-  if (looksLikeSvg(url)) {
-    writeNote(ctx, `[Image skipped — SVG not supported] ${alt || ""}`.trim());
+  const image = (await ctx.images.get(url)) ?? (fallbackUrl ? await ctx.images.get(fallbackUrl) : null);
+  if (!image) {
+    // Don't clutter the article with a box for every decorative image
+    // that failed; only say something when there is alt text worth
+    // preserving.
+    if (alt) writeNote(ctx, `[Image not available] ${alt}`);
     return;
   }
 
-  const fetched = await fetchImageBuffer(url);
-  if (!fetched) {
-    writeNote(
-      ctx,
-      `[Image could not be loaded]\nSource: ${url}${alt ? `\nAlt: ${alt}` : ""}`,
-    );
-    return;
+  const usableHeight = ctx.pageBottom - MARGIN;
+  const ratio = image.height / image.width;
+
+  // A tall infographic scaled to fit beside body text ends up a few
+  // millimetres wide and unreadable. Give it the full column instead,
+  // across as many pages as it needs.
+  if (ratio > TALL_IMAGE_RATIO && CONTENT_WIDTH * ratio > usableHeight) {
+    const rendered = await writeTallImage(ctx, image, caption);
+    if (rendered) return;
   }
 
-  // Determine display width / height while preserving aspect ratio.
-  // pdfkit will read intrinsic dimensions from the buffer.
-  let intrinsicW = 0;
-  let intrinsicH = 0;
-  try {
-    // pdfkit exposes image metadata via the embedded image object after
-    // `doc.image(...)` — but we want to know dimensions BEFORE placing.
-    // Use the buffer's first bytes for PNG/JPEG headers as a fallback.
-    const b = fetched.buffer;
-    if (
-      b.length >= 24 &&
-      b[0] === 0xff &&
-      b[1] === 0xd8 &&
-      b[2] === 0xff
-    ) {
-      // JPEG — scan for SOFx marker (0xFFC0-0xFFCF, except 0xFFC4/0xFFC8/0xFFCC)
-      let i = 2;
-      while (i < b.length - 9) {
-        if (b[i] !== 0xff) {
-          i++;
-          continue;
-        }
-        const marker = b[i + 1];
-        if (
-          marker >= 0xc0 &&
-          marker <= 0xcf &&
-          marker !== 0xc4 &&
-          marker !== 0xc8 &&
-          marker !== 0xcc
-        ) {
-          intrinsicH = b.readUInt16BE(i + 5);
-          intrinsicW = b.readUInt16BE(i + 7);
-          break;
-        }
-        const segLen = b.readUInt16BE(i + 2);
-        i += 2 + segLen;
-      }
-    } else if (
-      b.length >= 24 &&
-      b[0] === 0x89 &&
-      b[1] === 0x50 &&
-      b[2] === 0x4e &&
-      b[3] === 0x47
-    ) {
-      intrinsicW = b.readUInt32BE(16);
-      intrinsicH = b.readUInt32BE(20);
-    } else if (
-      b.length >= 12 &&
-      b[0] === 0x52 &&
-      b[1] === 0x49 &&
-      b[2] === 0x46 &&
-      b[3] === 0x46 &&
-      b[8] === 0x57 &&
-      b[9] === 0x45 &&
-      b[10] === 0x42 &&
-      b[11] === 0x50
-    ) {
-      // WebP — too complex to parse headers quickly; fall through to
-      // pdfkit's intrinsic detection. pdfkit supports WebP via dep.
-    }
-  } catch {
-    /* ignore — let pdfkit handle */
-  }
-
-  // Cap width to content area; scale height proportionally.
   const maxW = CONTENT_WIDTH;
-  const maxH = PAGE.height * 0.65; // never let a single image dominate a page
+  const maxH = usableHeight * (ratio > TALL_IMAGE_RATIO ? 0.9 : maxHeightRatio);
 
-  let displayW = Math.min(maxW, intrinsicW || maxW);
-  let displayH = intrinsicW && intrinsicH
-    ? (displayW * intrinsicH) / intrinsicW
-    : displayW * 0.6;
-
-  if (displayH > maxH) {
-    const ratio = maxH / displayH;
-    displayH = maxH;
-    displayW = displayW * ratio;
+  let width = Math.min(maxW, image.width);
+  let height = (width * image.height) / image.width;
+  if (height > maxH) {
+    width = (width * maxH) / height;
+    height = maxH;
   }
 
-  // Reserve vertical space; if not enough, add a new page.
-  const captionHeight = caption
-    ? ctx.doc
-        .font(FONT_NAMES.bodyItalic)
-        .fontSize(9)
-        .heightOfString(caption, { width: CONTENT_WIDTH }) + 6
+  const captionOpts: InlineOpts = {
+    width: CONTENT_WIDTH,
+    baseFont: ctx.fonts.italic,
+    size: TYPE.caption,
+    color: COLOR.muted,
+    lineGap: 1.5,
+    align: "center",
+  };
+  const captionText = caption ? ctx.clean(caption) : "";
+  const captionHeight = captionText
+    ? measureRuns(ctx, [{ text: captionText }], captionOpts) + 6
     : 0;
-  ensureSpace(ctx, displayH + captionHeight + 12);
 
+  ensureSpace(ctx, height + captionHeight + 20);
   ctx.y += 8;
+
   try {
-    ctx.doc.image(fetched.buffer, MARGIN, ctx.y, {
-      width: displayW,
-      // pdfkit auto-calculates height when only width is given
+    ctx.doc.image(image.buffer, MARGIN + (CONTENT_WIDTH - width) / 2, ctx.y, {
+      width,
+      height,
     });
-    ctx.y += displayH + 4;
-  } catch (err) {
-    writeNote(
-      ctx,
-      `[Image could not be embedded: ${(err as Error).message}]\nSource: ${url}`,
-    );
+    ctx.y += height + 6;
+  } catch {
+    if (alt) writeNote(ctx, `[Image could not be embedded] ${alt}`);
     return;
   }
 
-  if (caption) {
-    ctx.doc
-      .font(FONT_NAMES.bodyItalic)
-      .fontSize(9)
-      .fillColor("#666666")
-      .text(caption, MARGIN, ctx.y, {
-        width: CONTENT_WIDTH,
-        align: "center",
-      });
-    const capH = ctx.doc.heightOfString(caption, {
-      width: CONTENT_WIDTH,
-      font: FONT_NAMES.bodyItalic,
-      size: 9,
-    });
-    ctx.y += capH + 4;
-    ctx.doc.font(FONT_NAMES.body).fillColor("#222222");
+  if (captionText) {
+    ctx.y = drawText(ctx, captionText, MARGIN, ctx.y, captionOpts) + 6;
+  } else {
+    ctx.y += 4;
   }
 }
 
-function writeHeader(ctx: PdfBuildContext, article: ExtractedArticle) {
-  const { doc } = ctx;
+/**
+ * Lay out a tall figure across full-width pages, slicing it into bands
+ * when it is taller than a single page. Returns false if slicing wasn't
+ * possible, so the caller can fall back to shrink-to-fit.
+ */
+async function writeTallImage(
+  ctx: Ctx,
+  image: PreparedImage,
+  caption?: string,
+): Promise<boolean> {
+  const usableHeight = ctx.pageBottom - MARGIN;
+  const fullHeight = (CONTENT_WIDTH * image.height) / image.width;
+  const slices = Math.min(MAX_IMAGE_SLICES, Math.ceil(fullHeight / usableHeight));
 
-  // Source badge — small uppercase tag at the very top
-  const sourceLabel =
-    article.source === "x" ? "X (Twitter)" : article.source === "twitter" ? "X (Twitter)" : "Substack";
-  doc
-    .font(FONT_NAMES.bodyBold)
-    .fontSize(9)
-    .fillColor("#9ca3af")
-    .text(sourceLabel.toUpperCase(), MARGIN, ctx.y, {
-      width: CONTENT_WIDTH,
-      align: "left",
-    });
-  ctx.y += 14;
+  const bands = await sliceVertically(image, slices);
+  if (!bands || bands.length < 2) return false;
 
-  // Title
-  doc
-    .font(FONT_NAMES.bodyBold)
-    .fontSize(20)
-    .fillColor("#111111")
-    .text(article.title, MARGIN, ctx.y, {
-      width: CONTENT_WIDTH,
-      align: "left",
-      lineGap: 3,
-    });
-  const titleHeight = doc.heightOfString(article.title, {
-    width: CONTENT_WIDTH,
-    font: FONT_NAMES.bodyBold,
-    size: 20,
-    lineGap: 3,
-  });
-  ctx.y += titleHeight + 8;
+  const captionText = caption ? ctx.clean(caption) : "";
 
-  // Subtitle
-  if (article.subtitle) {
-    doc
-      .font(FONT_NAMES.bodyItalic)
-      .fontSize(12)
-      .fillColor("#555555")
-      .text(article.subtitle, MARGIN, ctx.y, {
-        width: CONTENT_WIDTH,
-        align: "left",
-        lineGap: 2,
-      });
-    const subHeight = doc.heightOfString(article.subtitle, {
-      width: CONTENT_WIDTH,
-      font: FONT_NAMES.bodyItalic,
-      size: 12,
-      lineGap: 2,
-    });
-    ctx.y += subHeight + 8;
+  for (const band of bands) {
+    const natural = (CONTENT_WIDTH * band.height) / band.width;
+    // Only break the page when the band genuinely doesn't fit. Breaking
+    // eagerly left pages holding a single orphaned word.
+    if (ctx.pageBottom - ctx.y < natural * 0.92) newPage(ctx);
+
+    const height = Math.min(natural, ctx.pageBottom - ctx.y);
+    const width = (height * band.width) / band.height;
+    try {
+      ctx.doc.image(band.buffer, MARGIN + (CONTENT_WIDTH - width) / 2, ctx.y, { width, height });
+      ctx.y += height + 6;
+    } catch {
+      /* skip this band rather than abandoning the figure */
+    }
   }
 
-  // Author + date row
-  const metaParts: string[] = [];
+  if (captionText) {
+    ctx.y =
+      drawText(ctx, captionText, MARGIN, ctx.y, {
+        width: CONTENT_WIDTH,
+        baseFont: ctx.fonts.italic,
+        size: TYPE.caption,
+        color: COLOR.muted,
+        lineGap: 1.5,
+        align: "center",
+      }) + 6;
+  }
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Document furniture                                                 */
+/* ------------------------------------------------------------------ */
+
+function writeHeader(ctx: Ctx, article: ExtractedArticle) {
+  const sourceLabel = article.source === "substack" ? "SUBSTACK" : "X (TWITTER)";
+
+  ctx.y = drawText(ctx, sourceLabel, MARGIN, ctx.y, {
+    width: CONTENT_WIDTH,
+    baseFont: ctx.fonts.bold,
+    size: 8,
+    color: COLOR.faint,
+  }) + 10;
+
+  ctx.y = drawText(ctx, article.title, MARGIN, ctx.y, {
+    width: CONTENT_WIDTH,
+    baseFont: ctx.fonts.bold,
+    size: TYPE.title,
+    color: COLOR.heading,
+    lineGap: 2,
+  }) + 8;
+
+  if (article.subtitle) {
+    ctx.y = drawText(ctx, article.subtitle, MARGIN, ctx.y, {
+      width: CONTENT_WIDTH,
+      baseFont: ctx.fonts.italic,
+      size: TYPE.subtitle,
+      color: COLOR.muted,
+      lineGap: 2,
+    }) + 10;
+  }
+
+  const meta: string[] = [];
   if (article.author) {
-    metaParts.push(
+    meta.push(
       article.authorHandle && article.authorHandle !== article.author
         ? `${article.author} (@${article.authorHandle})`
         : article.author,
     );
   }
-  if (article.publishedAt) {
-    try {
-      const d = new Date(article.publishedAt);
-      if (!isNaN(d.getTime())) {
-        metaParts.push(
-          d.toLocaleDateString("en-US", {
-            year: "numeric",
-            month: "long",
-            day: "numeric",
-          }),
-        );
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  if (metaParts.length) {
-    doc
-      .font(FONT_NAMES.body)
-      .fontSize(10)
-      .fillColor("#6b7280")
-      .text(metaParts.join("  •  "), MARGIN, ctx.y, {
-        width: CONTENT_WIDTH,
-        align: "left",
-      });
-    const metaH = doc.heightOfString(metaParts.join("  •  "), {
+  const date = formatDate(article.publishedAt);
+  if (date) meta.push(date);
+  if (article.readingMinutes) meta.push(`${article.readingMinutes} min read`);
+
+  if (meta.length) {
+    ctx.y = drawText(ctx, meta.join("  ·  "), MARGIN, ctx.y, {
       width: CONTENT_WIDTH,
-      font: FONT_NAMES.body,
-      size: 10,
-    });
-    ctx.y += metaH + 6;
+      baseFont: ctx.fonts.body,
+      size: TYPE.meta,
+      color: COLOR.muted,
+    }) + 4;
   }
 
-  // Source URL
-  doc
-    .font(FONT_NAMES.body)
-    .fontSize(8)
-    .fillColor("#9ca3af")
-    .text(article.sourceUrl, MARGIN, ctx.y, {
-      width: CONTENT_WIDTH,
-      align: "left",
-      link: article.sourceUrl,
-    });
-  const urlH = doc.heightOfString(article.sourceUrl, {
+  ctx.y = drawRuns(ctx, [{ text: ctx.clean(article.sourceUrl), link: article.sourceUrl }], MARGIN, ctx.y, {
     width: CONTENT_WIDTH,
-    font: FONT_NAMES.body,
+    baseFont: ctx.fonts.body,
     size: 8,
-  });
-  ctx.y += urlH + 8;
+    color: COLOR.faint,
+  }) + 10;
 
-  // Divider after the metadata header
   ctx.doc
+    .save()
     .moveTo(MARGIN, ctx.y)
     .lineTo(MARGIN + CONTENT_WIDTH, ctx.y)
-    .strokeColor("#dddddd")
-    .lineWidth(0.5)
-    .stroke();
-  ctx.y += 12;
+    .strokeColor(COLOR.rule)
+    .lineWidth(1)
+    .stroke()
+    .restore();
+  ctx.y += 16;
 }
 
-async function writeCoverImage(
-  ctx: PdfBuildContext,
-  url: string,
-) {
-  // Same as writeImage but uses larger max dimensions and no caption.
-  if (looksLikeSvg(url)) return;
-  const fetched = await fetchImageBuffer(url);
-  if (!fetched) return;
-
-  const maxW = CONTENT_WIDTH;
-  const maxH = PAGE.height * 0.4;
-  // We'll let pdfkit pick the size since we may not have parsed dims.
-  // Use width-first scaling.
-  let displayW = maxW;
-
-  // Try to compute aspect ratio from buffer headers (same logic as writeImage)
-  let intrinsicW = 0;
-  let intrinsicH = 0;
-  try {
-    const b = fetched.buffer;
-    if (b.length >= 24 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
-      let i = 2;
-      while (i < b.length - 9) {
-        if (b[i] !== 0xff) {
-          i++;
-          continue;
-        }
-        const marker = b[i + 1];
-        if (
-          marker >= 0xc0 &&
-          marker <= 0xcf &&
-          marker !== 0xc4 &&
-          marker !== 0xc8 &&
-          marker !== 0xcc
-        ) {
-          intrinsicH = b.readUInt16BE(i + 5);
-          intrinsicW = b.readUInt16BE(i + 7);
-          break;
-        }
-        const segLen = b.readUInt16BE(i + 2);
-        i += 2 + segLen;
-      }
-    } else if (
-      b.length >= 24 &&
-      b[0] === 0x89 &&
-      b[1] === 0x50 &&
-      b[2] === 0x4e &&
-      b[3] === 0x47
-    ) {
-      intrinsicW = b.readUInt32BE(16);
-      intrinsicH = b.readUInt32BE(20);
-    }
-  } catch {
-    /* ignore */
-  }
-
-  let displayH = intrinsicW && intrinsicH
-    ? (displayW * intrinsicH) / intrinsicW
-    : displayW * 0.5;
-
-  if (displayH > maxH) {
-    const ratio = maxH / displayH;
-    displayH = maxH;
-    displayW = displayW * ratio;
-  }
-
-  ensureSpace(ctx, displayH + 16);
-  ctx.y += 4;
-  try {
-    ctx.doc.image(fetched.buffer, MARGIN + (CONTENT_WIDTH - displayW) / 2, ctx.y, {
-      width: displayW,
-    });
-    ctx.y += displayH + 12;
-  } catch {
-    /* ignore — skip cover if it can't be embedded */
-  }
+function formatDate(iso?: string): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
 }
 
 /**
- * Footer drawn on every page: page number on the right, source attribution on the left.
- * Called via the doc's `pageAdded` event AND once for the first page (which
- * doesn't trigger `pageAdded`).
+ * Draw the footer on every buffered page.
+ *
+ * The bottom margin is temporarily zeroed: pdfkit auto-inserts a page
+ * whenever text is written below the bottom margin, which would send
+ * this loop into an endless page-adding spiral.
  */
-function writeFooter(doc: PDFDocument.PDFDocument, article: ExtractedArticle) {
+function writeFooters(ctx: Ctx, article: ExtractedArticle) {
+  const { doc } = ctx;
   const range = doc.bufferedPageRange();
+  const label = ctx.clean(
+    article.source === "substack" ? "Saved from Substack" : "Saved from X",
+  );
+
   for (let i = range.start; i < range.start + range.count; i++) {
     doc.switchToPage(i);
-    const isLastPage = i === range.start + range.count - 1;
-    doc
-      .font(FONT_NAMES.body)
-      .fontSize(8)
-      .fillColor("#9ca3af")
-      .text(
-        `Saved from ${article.source === "x" ? "X" : "Substack"}  •  Page ${i + 1} of ${range.count}`,
-        MARGIN,
-        PAGE.height - 36,
-        {
-          width: CONTENT_WIDTH,
-          align: isLastPage ? "right" : "right",
-        },
-      );
+    const savedBottom = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0;
+
+    const y = PAGE.height - MARGIN + 12;
+    doc.font(ctx.fonts.body).fontSize(TYPE.footer).fillColor(COLOR.faint);
+    doc.text(label, MARGIN, y, { width: CONTENT_WIDTH / 2, align: "left", lineBreak: false });
+    doc.text(`${i - range.start + 1} / ${range.count}`, MARGIN + CONTENT_WIDTH / 2, y, {
+      width: CONTENT_WIDTH / 2,
+      align: "right",
+      lineBreak: false,
+    });
+
+    doc.page.margins.bottom = savedBottom;
   }
 }
 
-/**
- * Render an `ExtractedArticle` to a PDF as a Node Buffer.
- *
- * The function is fully async because each image is fetched over HTTP
- * before being embedded.
- */
-export async function generatePdf(
-  article: ExtractedArticle,
-): Promise<Buffer> {
+/** Index of the page currently being written to. */
+function pageIndex(ctx: Ctx): number {
+  const range = ctx.doc.bufferedPageRange();
+  return range.start + range.count - 1;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Entry point                                                        */
+/* ------------------------------------------------------------------ */
+
+/** Render an `ExtractedArticle` to a PDF buffer. */
+export async function generatePdf(article: ExtractedArticle): Promise<Buffer> {
   const doc = new PDFDocument({
     size: [PAGE.width, PAGE.height],
     margins: { top: MARGIN, bottom: MARGIN, left: MARGIN, right: MARGIN },
     bufferPages: true,
+    autoFirstPage: true,
     info: {
       Title: article.title,
-      Author: article.author || article.authorHandle || "Unknown",
+      Author: article.author || article.authorHandle || undefined,
       Subject: article.subtitle || article.title,
       Keywords: article.source,
-      Creator: "Substack & X → PDF Converter",
+      Creator: "Article → PDF",
+      Producer: "pdfkit",
     },
   });
 
-  // Register Unicode-capable TTFs so bullet glyphs, em dashes, curly
-  // quotes, and other non-WinAnsi characters render correctly.
-  registerUnicodeFonts(doc);
+  // Fonts are registered per document — see lib/fonts.ts for why caching
+  // this across documents is what produced the ENOENT 'Body-Bold' crash.
+  const fonts = registerFonts(doc);
+  const clean = makeSanitizer(fonts.unicode ? coverageFromDoc(doc, fonts.body) : null);
 
-  const ctx: PdfBuildContext = {
+  const ctx: Ctx = {
     doc,
+    fonts,
+    clean,
+    images: createImageLoader(),
     article,
     y: MARGIN,
-    pageBottom: PAGE.height - MARGIN,
+    pageBottom: PAGE.height - MARGIN - FOOTER_HEIGHT,
+    outlineStack: [],
   };
 
-  // --- Header (title / author / date / URL) -----------------------------
+  doc.font(fonts.body).fontSize(TYPE.body).fillColor(COLOR.ink);
+
   writeHeader(ctx, article);
 
-  // --- Optional warning banner -------------------------------------------
-  if (article.warning) {
-    writeNote(ctx, article.warning);
+  if (!fonts.unicode) {
+    writeNote(
+      ctx,
+      "Unicode fonts could not be loaded on the server, so Greek letters, " +
+        "arrows and other special characters may be missing from this PDF.",
+    );
   }
+  if (article.warning) writeNote(ctx, article.warning);
 
-  // --- Cover image --------------------------------------------------------
   if (article.coverImageUrl) {
-    await writeCoverImage(ctx, article.coverImageUrl);
+    await writeImage(ctx, article.coverImageUrl, undefined, undefined, 0.38);
   }
 
-  // --- Body blocks --------------------------------------------------------
   for (const block of article.blocks) {
-    switch (block.type) {
-      case "heading":
-        writeHeading(ctx, block.text, block.level, block.runs);
-        break;
-      case "paragraph":
-        writeParagraph(ctx, block.text, block.runs);
-        break;
-      case "quote":
-        writeQuote(ctx, block.text, block.runs);
-        break;
-      case "list":
-        writeList(ctx, block.items, block.ordered);
-        break;
-      case "table":
-        writeTable(ctx, block.rows, block.caption);
-        break;
-      case "code":
-        writeCode(ctx, block.text);
-        break;
-      case "note":
-        writeNote(ctx, block.text);
-        break;
-      case "divider":
-        writeDivider(ctx);
-        break;
-      case "image":
-        await writeImage(ctx, block.url, block.caption, block.alt);
-        break;
-    }
+    await writeBlock(ctx, block);
   }
 
-  // --- Footers on every page ---------------------------------------------
-  writeFooter(doc, article);
+  writeFooters(ctx, article);
   doc.end();
 
-  // Collect the PDF stream into a Buffer
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
-    doc.on("data", (c: Buffer) => chunks.push(c));
+    doc.on("data", (chunk: Buffer) => chunks.push(chunk));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
-    doc.on("error", (e: Error) => reject(e));
+    doc.on("error", reject);
   });
 }
 
-/** Build a safe filename for the download from the article title. */
+async function writeBlock(ctx: Ctx, block: Block) {
+  switch (block.type) {
+    case "heading":
+      writeHeading(ctx, block.text, block.level, block.runs);
+      break;
+    case "paragraph":
+      writeParagraph(ctx, block.text, block.runs);
+      break;
+    case "quote":
+      writeQuote(ctx, block.text, block.runs);
+      break;
+    case "list":
+      writeList(ctx, block.items, block.ordered, block.start ?? 1);
+      break;
+    case "table":
+      writeTable(ctx, block.rows, block.caption);
+      break;
+    case "code":
+      writeCode(ctx, block.text);
+      break;
+    case "note":
+      writeNote(ctx, block.text);
+      break;
+    case "divider":
+      writeDivider(ctx);
+      break;
+    case "image":
+      await writeImage(ctx, block.url, block.caption, block.alt, 0.62, block.fallbackUrl);
+      break;
+  }
+}
+
+/** Build a filesystem-safe filename for the download. */
 export function buildFilename(article: ExtractedArticle): string {
   const base = (article.title || "article")
+    .normalize("NFKD")
     .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .trim()
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
-    .slice(0, 80)
-    .replace(/^-|-$/g, "");
+    .slice(0, 90)
+    .replace(/^-+|-+$/g, "");
   return `${base || "article"}.pdf`;
 }

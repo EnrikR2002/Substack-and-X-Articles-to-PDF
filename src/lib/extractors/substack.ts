@@ -9,21 +9,24 @@ import type {
 } from "./types";
 import { ExtractionError } from "./types";
 
+type AnyNode = cheerio.Cheerio<never>;
+
 const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/* ------------------------------------------------------------------ */
+/*  URL handling                                                       */
+/* ------------------------------------------------------------------ */
 
 /**
- * Determine whether a URL points at a Substack article.
+ * Does this URL look like a Substack article?
  *
  * Accepted shapes:
  *   https://example.substack.com/p/{slug}
  *   https://www.lennysnewsletter.com/p/{slug}    (custom domain)
- *   https://substack.com/@handle/p-{id}          (Substack-network profile URL)
- *
- * The `@handle/p-{id}` form is what users see when they copy a link from
- * Substack's discover feed. The `{id}` is a numeric post ID that we can
- * plug straight into Substack's public `/api/v1/posts/by-id/{id}` endpoint,
- * which returns the full body HTML — no scraping required.
+ *   https://substack.com/@handle/p-{id}          (network profile URL)
+ *   https://open.substack.com/pub/{pub}/p/{slug} (share URL)
  */
 export function looksLikeSubstack(url: URL): boolean {
   const host = url.hostname;
@@ -33,15 +36,12 @@ export function looksLikeSubstack(url: URL): boolean {
   return false;
 }
 
-/**
- * Parse a Substack URL into one of three shapes:
- *   - `{ kind: "api", postId }`    — substack.com/@handle/p-{id}
- *   - `{ kind: "page", url }`      — any other URL we'll fetch as HTML
- *   - `{ kind: "invalid" }`        — not a Substack article URL
- */
-export function parseSubstackUrl(
-  rawUrl: string,
-): { kind: "api"; postId: string } | { kind: "page"; url: string } | { kind: "invalid" } {
+export type ParsedSubstackUrl =
+  | { kind: "api"; postId: string }
+  | { kind: "page"; url: string }
+  | { kind: "invalid" };
+
+export function parseSubstackUrl(rawUrl: string): ParsedSubstackUrl {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -49,27 +49,49 @@ export function parseSubstackUrl(
     return { kind: "invalid" };
   }
 
-  // substack.com/@handle/p-{id}
+  const host = u.hostname.replace(/^www\./, "");
+
+  // substack.com/@handle/p-{id} — the profile/share URL. The body is
+  // client-rendered there, so it has to go through the JSON API.
   const profileMatch = u.pathname.match(/^\/@[^/]+\/p-(\d+)$/);
-  if (
-    (u.hostname === "substack.com" || u.hostname === "www.substack.com") &&
-    profileMatch
-  ) {
+  if (host === "substack.com" && profileMatch) {
     return { kind: "api", postId: profileMatch[1] };
   }
 
-  // *.substack.com/p/{slug} OR custom-domain /p/{slug}
-  if (u.pathname.startsWith("/p/")) {
-    return { kind: "page", url: rawUrl };
+  // open.substack.com/pub/{publication}/p/{slug} — the "share" URL that
+  // Substack's own share button produces. Rewrite it to the canonical
+  // publication URL, which serves the article as static HTML.
+  const openMatch = u.pathname.match(/^\/pub\/([^/]+)\/p\/([^/]+)/);
+  if (host === "open.substack.com" && openMatch) {
+    return { kind: "page", url: `https://${openMatch[1]}.substack.com/p/${openMatch[2]}` };
   }
 
-  // *.substack.com root or section pages aren't articles
-  if (u.hostname.endsWith(".substack.com") && !u.pathname.startsWith("/p/")) {
-    return { kind: "invalid" };
-  }
+  if (u.pathname.startsWith("/p/")) return { kind: "page", url: rawUrl };
+
+  if (host.endsWith(".substack.com")) return { kind: "invalid" };
 
   return { kind: "invalid" };
 }
+
+/** Resolve a possibly-relative href against the article URL. */
+function absolutize(href: string | undefined, baseUrl: string): string | undefined {
+  if (!href) return undefined;
+  const trimmed = href.trim();
+  if (!trimmed) return undefined;
+  // In-page anchors (footnote jumps, heading links) can't be followed in
+  // a standalone PDF — keep the text, drop the link.
+  if (trimmed.startsWith("#")) return undefined;
+  if (/^(javascript|data):/i.test(trimmed)) return undefined;
+  try {
+    return new URL(trimmed, baseUrl).toString();
+  } catch {
+    return undefined;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Fetching                                                           */
+/* ------------------------------------------------------------------ */
 
 export async function fetchSubstackHtml(url: string): Promise<string> {
   let res: Response;
@@ -84,294 +106,530 @@ export async function fetchSubstackHtml(url: string): Promise<string> {
     });
   } catch (err) {
     throw new ExtractionError(
-      `Could not reach Substack URL: ${(err as Error).message}`,
+      `Could not reach that URL: ${(err as Error).message}`,
       err,
     );
   }
-  if (!res.ok) {
+  if (res.status === 403 || res.status === 401) {
     throw new ExtractionError(
-      `Substack returned HTTP ${res.status} for ${url}`,
+      "Substack refused the request (HTTP " +
+        res.status +
+        "). The post is probably subscriber-only.",
     );
   }
+  if (!res.ok) {
+    throw new ExtractionError(`Substack returned HTTP ${res.status} for ${url}`);
+  }
   const html = await res.text();
-  // If the page is actually a Substack page, the HTML will contain
-  // either `substackcdn.com` or `available-content` or `body markup`.
   if (
     !html.includes("substackcdn.com") &&
     !html.includes("available-content") &&
-    !html.includes('class="body markup"')
+    !html.includes('class="body markup"') &&
+    !html.includes("substack.com")
   ) {
-    throw new ExtractionError(
-      "URL does not appear to be a Substack article page.",
-    );
+    throw new ExtractionError("That page doesn't look like a Substack article.");
   }
   return html;
 }
 
-/**
- * Walk the article body and convert each top-level child element into
- * a `Block`. We try to preserve reading order — Substack renders the
- * body as a flat list of <p>, <h2>, <h3>, <h4>, <blockquote>, <ul>, <ol>,
- * <table>, <pre>, captioned-image containers, and embedded tweets.
- *
- * Lists can nest arbitrarily deep — Substack allows <ul> inside <li>
- * inside <ul>, etc. We recursively parse them into `ListItem` trees
- * where each item has an optional `children` array. Without this
- * recursion, sub-bullets get flattened into the parent item's text
- * via cheerio's `.text()`, which is the bug the user reported.
- */
-function bodyToBlocks($: cheerio.CheerioAPI, body: cheerio.Cheerio<any>): Block[] {
-  const blocks: Block[] = [];
+/* ------------------------------------------------------------------ */
+/*  DOM cleanup                                                        */
+/* ------------------------------------------------------------------ */
 
-  /**
-   * Render an embedded tweet. Substack wraps these in a div with
-   * `data-component-name="Twitter2ToDOM"` and a `data-attrs` attribute
-   * that holds the full tweet as entity-encoded JSON. Parsing that JSON
-   * gives us a much cleaner extraction than walking the rendered DOM
-   * (which mashes the author name, handle, text, and engagement metrics
-   * into one run-on string).
-   */
-  const pushTweetBlock = (node: cheerio.Cheerio<any>) => {
-    const attrsRaw = node.attr("data-attrs") || node.find("[data-attrs]").first().attr("data-attrs");
-    if (!attrsRaw) return false;
-    try {
-      const json = JSON.parse(decodeEntities(attrsRaw));
-      const lines: string[] = [];
-      const name = json.name || "";
-      const handle = json.username ? `@${json.username}` : "";
-      if (name || handle) {
-        lines.push(`${name}${handle ? ` (${handle})` : ""}`);
-      }
-      if (json.date) {
-        try {
-          const d = new Date(json.date);
-          if (!isNaN(d.getTime())) {
-            lines.push(
-              d.toLocaleString("en-US", {
-                year: "numeric",
-                month: "short",
-                day: "numeric",
-                hour: "numeric",
-                minute: "2-digit",
-              }),
-            );
-          }
-        } catch {
-          /* ignore */
-        }
-      }
-      if (json.full_text) {
-        lines.push(json.full_text.trim());
-      }
-      if (json.quoted_tweet) {
-        const q = json.quoted_tweet;
-        const qName = q.name || "";
-        const qHandle = q.username ? `@${q.username}` : "";
-        lines.push("");
-        lines.push(
-          `Quoting ${qName}${qHandle ? ` (${qHandle})` : ""}:\n${(q.full_text || "").trim()}`,
-        );
-      }
-      // Engagement metrics — keep them subtle
-      const metrics: string[] = [];
-      if (typeof json.reply_count === "number") metrics.push(`${json.reply_count} replies`);
-      if (typeof json.retweet_count === "number") metrics.push(`${json.retweet_count} reposts`);
-      if (typeof json.like_count === "number") metrics.push(`${json.like_count} likes`);
-      if (typeof json.impression_count === "number") {
-        metrics.push(`${(json.impression_count / 1000).toFixed(0)}K views`);
-      }
-      if (metrics.length) lines.push(metrics.join(" · "));
-      if (lines.length) {
-        blocks.push({ type: "quote", text: lines.join("\n") });
-      }
-      // Photos attached to the tweet
-      if (Array.isArray(json.photos)) {
-        for (const photo of json.photos) {
-          const url = photo.url || photo.media_url_https;
-          if (url) {
-            blocks.push({
-              type: "image",
-              url,
-              caption: photo.alt_text || undefined,
-            });
-          }
-        }
-      }
-      return true;
-    } catch {
-      return false;
-    }
+/**
+ * Selectors for Substack's interactive chrome, which is interleaved with
+ * the prose inside `.body.markup` and has no business in a PDF.
+ *
+ * The heading anchor widget is the important one: every `<h2>` now ends
+ * with a nested `<div class="header-anchor-parent">` containing a button
+ * and an SVG. Left in place it injects stray line breaks (and, for
+ * `.pencraft` share widgets, whole paragraphs of button labels) into the
+ * extracted text.
+ */
+const CHROME_SELECTORS = [
+  ".header-anchor-parent",
+  ".header-anchor",
+  ".subscription-widget-wrap",
+  ".subscription-widget",
+  ".subscribe-widget",
+  ".button-wrapper",
+  ".image-link-expand",
+  ".pencraft.pc-display-contents",
+  ".post-ufi",
+  ".like-button-container",
+  ".comments-section",
+  ".paywall-jump",
+  ".share-dialog",
+  ".poll-vote-button",
+  ".digest-post-embed .pencraft",
+  "button",
+  "svg",
+  "script",
+  "style",
+  "noscript",
+  "form",
+  "input",
+  "[aria-hidden='true']",
+].join(", ");
+
+function stripChrome($: cheerio.CheerioAPI, root: AnyNode) {
+  root.find(CHROME_SELECTORS).remove();
+  // KaTeX renders every formula twice — once as MathML for screen
+  // readers, once as styled HTML. Keeping both yields doubled text like
+  // "5α5α". Drop the MathML half and keep the visual one.
+  root.find(".katex-mathml, annotation, math").remove();
+}
+
+/* ------------------------------------------------------------------ */
+/*  Inline runs                                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Convert inline HTML into styled runs.
+ *
+ * Recognised: <strong>/<b>, <em>/<i>, <sup>, <sub>, <code>, <a href>,
+ * <br>, and Substack's `.footnote-anchor` (a link whose text is the
+ * footnote number — rendered as a superscript, not a link, because the
+ * jump target doesn't exist in a PDF).
+ *
+ * Text nodes are pushed with the styling that is active at that exact
+ * moment, which is what makes a bold lead-in inside a paragraph come out
+ * bold rather than being folded into one flat run.
+ */
+function parseInlineRuns(
+  $: cheerio.CheerioAPI,
+  node: AnyNode,
+  baseUrl: string,
+): InlineRun[] {
+  const runs: InlineRun[] = [];
+
+  interface Style {
+    bold?: boolean;
+    italic?: boolean;
+    superscript?: boolean;
+    code?: boolean;
+    link?: string;
+  }
+
+  const pushText = (text: string, style: Style) => {
+    if (!text) return;
+    runs.push({
+      text,
+      bold: style.bold,
+      italic: style.italic,
+      superscript: style.superscript,
+      link: style.link,
+    });
   };
 
-  body.children().each((_, el) => {
-    const node = $(el);
-    const tag = node.get(0)?.tagName?.toLowerCase() ?? "";
-
-    // Embedded tweet — must check BEFORE the generic image / div handling
-    // because the tweet container has many child images (avatars, etc.).
-    if (
-      node.attr("data-component-name") === "Twitter2ToDOM" ||
-      node.find('[data-component-name="Twitter2ToDOM"]').length
-    ) {
-      if (pushTweetBlock(node)) return;
-    }
-
-    // Captioned image container — Substack wraps images in:
-    // <div class="captioned-image-container">
-    //   <figure>
-    //     <a href="..."><img ...></a>
-    //     <figcaption>caption</figcaption>
-    //   </figure>
-    // </div>
-    if (node.hasClass("captioned-image-container") || tag === "figure") {
-      const img = node.find("img").first();
-      const src = img.attr("src") || img.attr("data-src");
-      const caption = node.find("figcaption").first().text().trim();
-      const alt = img.attr("alt")?.trim();
-      if (src) {
-        blocks.push({
-          type: "image",
-          url: src,
-          caption: caption || undefined,
-          alt: alt || undefined,
-        });
+  const walk = (n: AnyNode, style: Style) => {
+    n.contents().each((_, child) => {
+      if (child.type === "text") {
+        pushText(child.data ?? "", style);
+        return;
       }
-      return;
-    }
+      if (child.type !== "tag") return;
 
-    // Inline image not wrapped in a container
-    if (tag === "img") {
-      const src = node.attr("src") || node.attr("data-src");
-      if (src) {
-        blocks.push({ type: "image", url: src, alt: node.attr("alt") });
+      const $child = $(child) as unknown as AnyNode;
+      const tag = child.name?.toLowerCase() ?? "";
+
+      if (tag === "br") {
+        runs.push({ text: "\n", ...style });
+        return;
       }
-      return;
-    }
 
-    if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") {
-      const runs = parseInlineRuns($, node);
-      const text = runsText(runs);
-      if (text) {
-        const level = (tag === "h1" ? 1 : tag === "h2" ? 2 : tag === "h3" ? 3 : 4) as 1 | 2 | 3 | 4;
-        blocks.push({ type: "heading", level, text, runs });
+      // Block-level tags nested inside inline content (Substack wraps
+      // list-item text in <p>, table cells in <p>, etc.). Emit newline
+      // boundaries so the paragraphs stay distinct.
+      if (BLOCK_TAGS.has(tag)) {
+        if (runs.length && !runs[runs.length - 1].text.endsWith("\n")) {
+          runs.push({ text: "\n", ...style });
+        }
+        walk($child, style);
+        if (runs.length && !runs[runs.length - 1].text.endsWith("\n")) {
+          runs.push({ text: "\n", ...style });
+        }
+        return;
       }
-      return;
-    }
 
-    if (tag === "blockquote" || node.hasClass("blockquote")) {
-      const runs = parseInlineRuns($, node);
-      const text = runsText(runs) || cleanText(node);
-      if (text) blocks.push({ type: "quote", text, runs: runs.length ? runs : undefined });
-      return;
-    }
-
-    if (tag === "ul" || tag === "ol") {
-      const items = parseListItems($, node, tag === "ol");
-      if (items.length) {
-        blocks.push({ type: "list", ordered: tag === "ol", items });
+      const next: Style = { ...style };
+      if (tag === "strong" || tag === "b") next.bold = true;
+      if (tag === "em" || tag === "i" || tag === "cite") next.italic = true;
+      if (tag === "sup") next.superscript = true;
+      if (tag === "u" || tag === "mark") {
+        /* no dedicated style — render as-is */
       }
-      return;
-    }
-
-    if (tag === "table") {
-      const table = parseTable($, node);
-      if (table.rows.length) {
-        blocks.push(table);
-      }
-      return;
-    }
-
-    if (tag === "pre") {
-      const text = node.text();
-      if (text.trim()) blocks.push({ type: "code", text });
-      return;
-    }
-
-    if (tag === "hr") {
-      blocks.push({ type: "divider" });
-      return;
-    }
-
-    if (tag === "p") {
-      // A <p> may contain an <img> instead of text
-      const img = node.find("img").first();
-      if (img.length) {
-        const src = img.attr("src") || img.attr("data-src");
-        if (src) {
-          blocks.push({ type: "image", url: src, alt: img.attr("alt") });
+      if (tag === "a") {
+        // A footnote reference: keep the number as a superscript marker.
+        if ($child.hasClass("footnote-anchor")) {
+          const label = $child.text().trim();
+          if (label) pushText(label, { ...next, superscript: true, link: undefined });
           return;
         }
+        next.link = absolutize($child.attr("href"), baseUrl);
       }
-      const runs = parseInlineRuns($, node);
-      const text = runsText(runs) || cleanText(node);
-      if (text) blocks.push({ type: "paragraph", text, runs: runs.length ? runs : undefined });
-      return;
-    }
+      if (tag === "sub") {
+        // No subscript support in the renderer; parentheses keep the
+        // meaning of things like H(2)O without silently merging digits.
+        const label = $child.text().trim();
+        if (label) pushText(`(${label})`, next);
+        return;
+      }
+      walk($child, next);
+    });
+  };
 
-    // Fallback for other block-level containers (div, section, etc.)
-    // Walk into them so we don't lose content.
-    const runs = parseInlineRuns($, node);
-    const text = runsText(runs) || cleanText(node);
-    if (text) {
-      blocks.push({ type: "paragraph", text, runs: runs.length ? runs : undefined });
-    }
-  });
+  walk(node, {});
+  return trimRuns(mergeRuns(runs));
+}
 
-  return blocks;
+const BLOCK_TAGS = new Set([
+  "p",
+  "div",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "section",
+  "article",
+  "figure",
+  "figcaption",
+]);
+
+/** Merge adjacent runs that share styling; drop empty ones. */
+function mergeRuns(runs: InlineRun[]): InlineRun[] {
+  const out: InlineRun[] = [];
+  for (const run of runs) {
+    if (!run.text) continue;
+    const last = out[out.length - 1];
+    if (
+      last &&
+      !!last.bold === !!run.bold &&
+      !!last.italic === !!run.italic &&
+      !!last.superscript === !!run.superscript &&
+      last.link === run.link
+    ) {
+      last.text += run.text;
+    } else {
+      out.push({ ...run });
+    }
+  }
+  return out;
 }
 
 /**
- * Parse a <ul> or <ol> element into a `ListItem[]` tree. Each <li> is
- * converted into a `ListItem` with:
- *   - `text`: the plain-text content of the <li> EXCLUDING any nested
- *     <ul>/<ol> (so sub-bullets don't get flattened into the parent)
- *   - `runs`: structured inline runs (bold, italic, superscript, links)
- *     extracted from the immediate content
- *   - `children`: the parsed `ListItem[]` of any nested <ul>/<ol> inside
- *     this <li>
+ * Trim whitespace at the edges of a run array.
  *
- * This recursion is the fix for the "messy bullets" bug — without it,
- * cheerio's `.text()` mashes a multi-level list into a single flat
- * string per top-level <li>.
+ * `parseInlineRuns` inserts `\n` runs around block-level tags, so a
+ * `<li><p>text</p></li>` produces a leading and trailing newline. Left in
+ * place those render as blank lines under every bullet, which is what
+ * made nested lists look broken.
  */
-function parseListItems(
+function trimRuns(runs: InlineRun[]): InlineRun[] {
+  const out = runs.slice();
+  while (out.length && !out[0].text.trim()) out.shift();
+  while (out.length && !out[out.length - 1].text.trim()) out.pop();
+  if (out.length) {
+    out[0] = { ...out[0], text: out[0].text.replace(/^\s+/, "") };
+    const lastIdx = out.length - 1;
+    out[lastIdx] = { ...out[lastIdx], text: out[lastIdx].text.replace(/\s+$/, "") };
+  }
+  // Collapse runs of spaces inside each run — HTML collapses whitespace
+  // and Substack's markup is full of newline-indented source.
+  return out
+    .map((r) => ({ ...r, text: r.text.replace(/[ \t]*\n[ \t]*/g, "\n").replace(/[ \t]{2,}/g, " ") }))
+    .filter((r) => r.text.length > 0);
+}
+
+function runsText(runs: InlineRun[]): string {
+  return runs.map((r) => r.text).join("");
+}
+
+/* ------------------------------------------------------------------ */
+/*  Block parsing                                                      */
+/* ------------------------------------------------------------------ */
+
+interface ParseState {
+  $: cheerio.CheerioAPI;
+  baseUrl: string;
+  blocks: Block[];
+  /** Guards against pathological nesting in hand-written HTML. */
+  depth: number;
+}
+
+/** Container tags we descend into rather than flattening to a paragraph. */
+const CONTAINER_TAGS = new Set(["div", "section", "article", "main", "aside", "span"]);
+
+/** Substack widgets that carry no article content. */
+const SKIPPED_COMPONENTS = new Set([
+  "SubscribeWidgetToDOM",
+  "SubscribeWidget",
+  "ButtonCreateButton",
+  "PaywallCTA",
+  "PollToDOM",
+  "Poll",
+  "ShareWidget",
+  "CommentInput",
+  "GiftSubscriptionWidget",
+]);
+
+/** Widgets whose content is playable media a PDF can't hold. */
+const MEDIA_COMPONENTS = new Set([
+  "YoutubeVideoToDOM",
+  "NativeVideoEmbed",
+  "AudioEmbedPlayer",
+  "SpotifyEmbed",
+  "VimeoVideoToDOM",
+]);
+
+function bodyToBlocks(
   $: cheerio.CheerioAPI,
-  listNode: cheerio.Cheerio<any>,
-  ordered: boolean,
-): ListItem[] {
+  body: AnyNode,
+  baseUrl: string,
+): Block[] {
+  const state: ParseState = { $, baseUrl, blocks: [], depth: 0 };
+  walkChildren(state, body);
+  return mergeAdjacentLists(state.blocks);
+}
+
+function walkChildren(state: ParseState, parent: AnyNode) {
+  parent.children().each((_, el) => {
+    handleNode(state, state.$(el) as unknown as AnyNode);
+  });
+}
+
+function handleNode(state: ParseState, node: AnyNode) {
+  const { $, baseUrl } = state;
+  const el = node.get(0) as { tagName?: string } | undefined;
+  const tag = el?.tagName?.toLowerCase() ?? "";
+
+  // --- Substack's own embed components ---------------------------------
+  // Each of these is a whole widget rather than prose. Without special
+  // handling the generic container walk descends into them and emits the
+  // widget's furniture as content — a linked post's headline became a
+  // document heading (and a PDF bookmark), and its "Read full story"
+  // button became a paragraph.
+  const component = node.attr("data-component-name") ?? "";
+
+  if (component === "DigestPostEmbed" || (node.attr("class") ?? "").includes("digestPostEmbed")) {
+    pushLinkedPost(state, node);
+    return;
+  }
+  if (SKIPPED_COMPONENTS.has(component)) return;
+  if (MEDIA_COMPONENTS.has(component)) {
+    const href =
+      absolutize(node.find("a[href]").first().attr("href"), baseUrl) ??
+      absolutize(node.find("iframe[src]").first().attr("src"), baseUrl);
+    state.blocks.push({
+      type: "note",
+      text: href
+        ? `Embedded ${component.includes("Youtube") ? "video" : "media"} (not included in the PDF): ${href}`
+        : "Embedded media is not included in the PDF.",
+    });
+    return;
+  }
+
+  // --- Embedded tweet -----------------------------------------------
+  if (
+    component === "Twitter2ToDOM" ||
+    node.hasClass("tweet") ||
+    node.find('[data-component-name="Twitter2ToDOM"]').length
+  ) {
+    if (pushTweet(state, node)) return;
+  }
+
+  // --- Images ---------------------------------------------------------
+  if (node.hasClass("captioned-image-container") || tag === "figure") {
+    pushImage(state, node);
+    return;
+  }
+  if (tag === "img") {
+    const url = pickImageUrl(node, baseUrl);
+    if (url) state.blocks.push({ type: "image", url, alt: node.attr("alt")?.trim() || undefined });
+    return;
+  }
+
+  // --- Headings -------------------------------------------------------
+  if (/^h[1-6]$/.test(tag)) {
+    const runs = parseInlineRuns($, node, baseUrl);
+    const text = runsText(runs).trim();
+    if (!text) return;
+    const raw = Number(tag[1]);
+    const level = (raw >= 4 ? 4 : raw) as 1 | 2 | 3 | 4;
+    state.blocks.push({ type: "heading", level, text, runs });
+    return;
+  }
+
+  // --- Quotes ---------------------------------------------------------
+  if (tag === "blockquote" || node.hasClass("blockquote") || node.hasClass("pullquote")) {
+    const runs = parseInlineRuns($, node, baseUrl);
+    const text = runsText(runs).trim();
+    if (text) state.blocks.push({ type: "quote", text, runs });
+    return;
+  }
+
+  // --- Lists ----------------------------------------------------------
+  if (tag === "ul" || tag === "ol") {
+    const ordered = tag === "ol";
+    const items = parseListItems(state, node, ordered);
+    if (items.length) {
+      const start = Number(node.attr("start"));
+      state.blocks.push({
+        type: "list",
+        ordered,
+        items,
+        start: Number.isFinite(start) && start > 0 ? start : undefined,
+      });
+    }
+    return;
+  }
+
+  // --- Tables ---------------------------------------------------------
+  if (tag === "table") {
+    const table = parseTable(state, node);
+    if (table.rows.length) state.blocks.push(table);
+    return;
+  }
+
+  // --- Code -----------------------------------------------------------
+  if (tag === "pre") {
+    const text = node.text().replace(/\s+$/, "");
+    if (text.trim()) state.blocks.push({ type: "code", text });
+    return;
+  }
+
+  if (tag === "hr") {
+    state.blocks.push({ type: "divider" });
+    return;
+  }
+
+  // --- Iframe embeds (YouTube, Spotify, …) -----------------------------
+  if (tag === "iframe") {
+    const src = absolutize(node.attr("src"), baseUrl);
+    if (src) {
+      state.blocks.push({ type: "note", text: `Embedded media (not included in the PDF): ${src}` });
+    }
+    return;
+  }
+
+  // --- Paragraphs -------------------------------------------------------
+  if (tag === "p") {
+    // A paragraph whose only content is an image.
+    const img = node.find("img").first();
+    if (img.length && !node.text().trim()) {
+      const url = pickImageUrl(img as unknown as AnyNode, baseUrl);
+      if (url) state.blocks.push({ type: "image", url, alt: img.attr("alt")?.trim() || undefined });
+      return;
+    }
+    const runs = parseInlineRuns($, node, baseUrl);
+    const text = runsText(runs).trim();
+    if (text) state.blocks.push({ type: "paragraph", text, runs });
+    return;
+  }
+
+  // --- Generic containers ------------------------------------------------
+  // Descend instead of flattening. The previous version turned an entire
+  // <div> section into one giant paragraph, destroying every heading,
+  // list and image inside it.
+  if (CONTAINER_TAGS.has(tag)) {
+    if (state.depth > 12) return;
+    const hasBlockChildren = node.children().filter((_, child) => {
+      const name = (child as { tagName?: string }).tagName?.toLowerCase() ?? "";
+      return (
+        BLOCK_TAGS.has(name) ||
+        CONTAINER_TAGS.has(name) ||
+        ["ul", "ol", "table", "pre", "hr", "img", "iframe"].includes(name)
+      );
+    }).length > 0;
+
+    if (hasBlockChildren) {
+      state.depth += 1;
+      walkChildren(state, node);
+      state.depth -= 1;
+      return;
+    }
+    const runs = parseInlineRuns($, node, baseUrl);
+    const text = runsText(runs).trim();
+    if (text) state.blocks.push({ type: "paragraph", text, runs });
+    return;
+  }
+
+  // --- Anything else ------------------------------------------------------
+  const runs = parseInlineRuns($, node, baseUrl);
+  const text = runsText(runs).trim();
+  if (text) state.blocks.push({ type: "paragraph", text, runs });
+}
+
+/**
+ * Consecutive `<ul>`s that Substack emits as separate siblings read as
+ * one list. Merging them avoids a visual gap mid-list.
+ */
+function mergeAdjacentLists(blocks: Block[]): Block[] {
+  const out: Block[] = [];
+  for (const block of blocks) {
+    const prev = out[out.length - 1];
+    if (
+      block.type === "list" &&
+      prev?.type === "list" &&
+      prev.ordered === block.ordered &&
+      block.start === undefined
+    ) {
+      prev.items = prev.items.concat(block.items);
+      continue;
+    }
+    out.push(block);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Lists                                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Parse a `<ul>`/`<ol>` into a `ListItem` tree.
+ *
+ * Each item's own text excludes any nested list, so sub-bullets stay
+ * sub-bullets instead of being flattened into the parent's text by
+ * cheerio's `.text()`. Nested lists are found anywhere inside the item
+ * (Substack sometimes wraps them in a `<div>`), not just as direct
+ * children.
+ */
+function parseListItems(state: ParseState, listNode: AnyNode, _ordered: boolean): ListItem[] {
+  const { $, baseUrl } = state;
   const items: ListItem[] = [];
 
-  // Direct children <li> only — `find("li")` would include nested <li>
-  // too, which would double-count them.
   listNode.children("li").each((_, liEl) => {
-    const li = $(liEl);
+    const li = $(liEl) as unknown as AnyNode;
 
-    // Find any nested lists inside this <li>
-    const nestedLists = li.children("ul,ol");
+    // Nested lists belonging to *this* item (not to a deeper one).
+    const nested = li.find("ul,ol").filter((_i, sub) => {
+      const parentLi = $(sub).parentsUntil(listNode, "li").first();
+      return parentLi.length === 0 || parentLi.get(0) === liEl;
+    });
 
-    // Clone the <li>, remove the nested lists, then parse the remaining
-    // content as inline runs. This is the cleanest way to get the
-    // immediate text of the <li> without mashing in the sub-items.
-    const liClone = $(`<div>${li.html() || ""}</div>`);
-    liClone.find("ul,ol").remove();
+    // Work on a copy with the nested lists removed so the item's own
+    // text is just its own text.
+    const clone = $(`<div>${li.html() ?? ""}</div>`) as unknown as AnyNode;
+    clone.find("ul,ol").remove();
 
-    const runs = parseInlineRuns($, liClone);
-    // `parseInlineRuns` already trims leading/trailing whitespace-only
-    // runs (which `parseInlineRuns` itself adds around block-level tags
-    // like the `<p>` Substack wraps bullet text in). The earlier bug
-    // — "the way some sentences newline within a bullet point is
-    // messed up" — was caused by these boundary `\n` runs rendering as
-    // stray blank lines below each bullet; trimming at parse time fixes
-    // every caller (list items, paragraphs, blockquotes, table cells).
+    const runs = parseInlineRuns($, clone, baseUrl);
     const text = runsText(runs).trim();
 
-    // Recurse into each nested list
     const children: ListItem[] = [];
-    nestedLists.each((_, nestedEl) => {
-      const nested = $(nestedEl);
-      const nestedTag = nested.get(0)?.tagName?.toLowerCase() ?? "ul";
-      const subItems = parseListItems($, nested, nestedTag === "ol");
-      if (subItems.length) children.push(...subItems);
+    let childrenOrdered = false;
+    nested.each((_i, sub) => {
+      const $sub = $(sub) as unknown as AnyNode;
+      const subTag = (sub as { tagName?: string }).tagName?.toLowerCase() ?? "ul";
+      const subItems = parseListItems(state, $sub, subTag === "ol");
+      if (subItems.length) {
+        if (subTag === "ol") childrenOrdered = true;
+        children.push(...subItems);
+      }
     });
 
     if (text || children.length) {
@@ -379,6 +637,7 @@ function parseListItems(
         text,
         runs: runs.length ? runs : undefined,
         children: children.length ? children : undefined,
+        childrenOrdered: children.length ? childrenOrdered : undefined,
       });
     }
   });
@@ -386,341 +645,379 @@ function parseListItems(
   return items;
 }
 
-/**
- * Trim leading and trailing whitespace-only runs from an InlineRun array,
- * and trim leading/trailing whitespace from the first/last non-whitespace
- * run's text. Returns a new array (does not mutate the input).
- *
- * This is the structured-runs equivalent of `String.prototype.trim()` —
- * the existing code only trimmed the joined text string, leaving the
- * underlying runs array polluted with leading/trailing `\n` runs that
- * would render as extra blank lines in the PDF.
- */
-function trimRuns(runs: InlineRun[]): InlineRun[] {
-  const out = runs.slice();
-  // Strip leading whitespace-only runs + leading whitespace on first run
-  while (out.length && out[0].text.trim() === "") {
-    out.shift();
-  }
-  if (out.length) {
-    const first = out[0];
-    out[0] = { ...first, text: first.text.replace(/^\s+/, "") };
-  }
-  // Strip trailing whitespace-only runs + trailing whitespace on last run
-  while (out.length && out[out.length - 1].text.trim() === "") {
-    out.pop();
-  }
-  if (out.length) {
-    const last = out[out.length - 1];
-    out[out.length - 1] = { ...last, text: last.text.replace(/\s+$/, "") };
-  }
-  return out;
-}
+/* ------------------------------------------------------------------ */
+/*  Tables                                                             */
+/* ------------------------------------------------------------------ */
 
 /**
- * Parse a <table> into a structured `table` Block. We treat the first
- * <tr> (or all rows inside <thead>) as header rows. Substack tables are
- * simple — they're used for protocol matrices, dosage tables, and
- * comparison tables.
+ * Parse a `<table>`.
+ *
+ * Empty cells are preserved: dropping them (as the previous version did)
+ * shifted every following cell one column to the left, silently
+ * scrambling the data in any table with a blank cell.
  */
 function parseTable(
-  $: cheerio.CheerioAPI,
-  tableNode: cheerio.Cheerio<any>,
+  state: ParseState,
+  tableNode: AnyNode,
 ): { type: "table"; rows: TableRow[]; caption?: string } {
+  const { $, baseUrl } = state;
   const rows: TableRow[] = [];
-
-  // Optional caption — Substack tables don't usually have <caption>
-  // but we look for it anyway.
   const caption = tableNode.find("caption").first().text().trim() || undefined;
 
-  // Header cells from <thead>
-  let headerCellsSeen = false;
-  tableNode.find("thead tr").each((_, tr) => {
+  // `find("tr")` already includes rows in thead/tbody and direct
+  // children, so it's the single source of truth — combining it with
+  // `children("tr")` produced duplicated rows.
+  tableNode.find("tr").each((_, tr) => {
+    const $tr = $(tr) as unknown as AnyNode;
+    const inHead = $tr.parents("thead").length > 0;
     const cells: TableCell[] = [];
-    $(tr)
-      .find("th,td")
-      .each((_, cell) => {
-        const runs = parseInlineRuns($, $(cell));
-        const text = runsText(runs).trim();
-        if (text) {
-          cells.push({ text, runs: runs.length ? runs : undefined, header: true });
-        }
-      });
-    if (cells.length) {
-      rows.push({ cells });
-      headerCellsSeen = true;
-    }
+
+    $tr.children("th,td").each((_i, cellEl) => {
+      const $cell = $(cellEl) as unknown as AnyNode;
+      const isHeader =
+        inHead || (cellEl as { tagName?: string }).tagName?.toLowerCase() === "th";
+      const runs = parseInlineRuns($, $cell, baseUrl);
+      const text = runsText(runs).trim();
+      const cell: TableCell = {
+        text,
+        runs: runs.length ? runs : undefined,
+        header: isHeader || undefined,
+      };
+      cells.push(cell);
+      // A colspan occupies extra grid columns; pad so later cells in the
+      // row still line up under the right headers.
+      const span = Number($cell.attr("colspan"));
+      for (let i = 1; i < (Number.isFinite(span) ? span : 1); i++) {
+        cells.push({ text: "" });
+      }
+    });
+
+    if (cells.some((c) => c.text)) rows.push({ cells });
   });
 
-  // Body rows from <tbody> (or direct <tr> if no thead)
-  const bodyRows = tableNode.find("tbody tr");
-  const tbodyOrDirect = bodyRows.length ? bodyRows : tableNode.children("tr").add(tableNode.find("tr"));
-  tbodyOrDirect.each((_, tr) => {
-    // Skip rows we already processed as thead
-    if ($(tr).parent().prop("tagName")?.toLowerCase() === "thead") return;
-    const cells: TableCell[] = [];
-    $(tr)
-      .find("th,td")
-      .each((_, cell) => {
-        const cellNode = $(cell);
-        const isHeader = cellNode.get(0)?.tagName?.toLowerCase() === "th";
-        const runs = parseInlineRuns($, cellNode);
-        const text = runsText(runs).trim();
-        if (text) {
-          cells.push({
-            text,
-            runs: runs.length ? runs : undefined,
-            header: isHeader || undefined,
-          });
-        }
-      });
-    if (cells.length) rows.push({ cells });
-  });
-
-  // If we still didn't find header cells but the first row looks like one
-  // (all bold), mark it as header.
-  if (!headerCellsSeen && rows.length >= 1) {
-    const first = rows[0];
-    const allBold = first.cells.every(
-      (c) => c.runs?.length && c.runs.every((r) => r.bold || r.text.trim() === ""),
+  // A leading all-bold row is a header row in disguise — common in
+  // Substack tables, which have no <thead>.
+  if (rows.length > 1 && !rows[0].cells.some((c) => c.header)) {
+    const allBold = rows[0].cells.every(
+      (c) => !c.text || (c.runs?.length && c.runs.every((r) => r.bold || !r.text.trim())),
     );
     if (allBold) {
-      first.cells = first.cells.map((c) => ({ ...c, header: true }));
+      rows[0].cells = rows[0].cells.map((c) => ({ ...c, header: true }));
     }
   }
 
   return { type: "table", rows, caption };
 }
 
+/* ------------------------------------------------------------------ */
+/*  Images                                                             */
+/* ------------------------------------------------------------------ */
+
 /**
- * Parse inline HTML content into a structured `InlineRun[]`. Walks the
- * DOM tree recursively, emitting one run per text node with the styling
- * inherited from its ancestor tags.
+ * Pick the best available source for an `<img>`.
  *
- * Recognized inline tags:
- *   <strong>, <b>          → bold
- *   <em>, <i>              → italic
- *   <sup>                  → superscript (used for footnote refs like [108])
- *   <a href="...">         → link (text becomes a clickable link)
- *   <br>                   → newline (preserved as a text run with "\n")
- *
- * Unknown tags are unwrapped — their text content is preserved but no
- * styling is applied.
- *
- * The result is consumed by `writeParagraph` / `writeList` / etc. in
- * the PDF generator, which switches fonts between runs to render mixed
- * styling inline.
+ * Substack serves a `srcset` with several widths; we take the widest
+ * that isn't absurd, then fall back to `src` / `data-src`. Everything is
+ * resolved against the article URL so relative sources still work.
  */
-function parseInlineRuns($: cheerio.CheerioAPI, node: cheerio.Cheerio<any>): InlineRun[] {
-  const runs: InlineRun[] = [];
-
-  /**
-   * Recursive DOM walker. The `opts` bag carries the styling inherited
-   * from ancestor tags. When we hit a text node, we IMMEDIATELY push
-   * a run with the current opts — this is critical, because if we
-   * buffered the text instead, we'd lose track of which styling was
-   * active when each character was emitted.
-   *
-   * (That was the bug that caused bold lead-ins like "Magnesium citrate"
-   * in <p><strong>Magnesium citrate</strong> is well absorbed...</p>
-   * to render as plain text: the buffer accumulated both styled and
-   * unstyled text into a single plain run.)
-   */
-  const walk = (
-    n: cheerio.Cheerio<any>,
-    opts: { bold?: boolean; italic?: boolean; superscript?: boolean; link?: string },
-  ) => {
-    n.contents().each((_, child) => {
-      if (child.type === "text") {
-        const txt = child.data || "";
-        if (txt) {
-          runs.push({
-            text: txt,
-            bold: opts.bold,
-            italic: opts.italic,
-            superscript: opts.superscript,
-            link: opts.link,
-          });
-        }
-        return;
+function pickImageUrl(img: AnyNode, baseUrl: string): string | undefined {
+  const srcset = img.attr("srcset");
+  if (srcset) {
+    let best: { url: string; width: number } | null = null;
+    for (const entry of srcset.split(",")) {
+      const [rawUrl, descriptor] = entry.trim().split(/\s+/);
+      if (!rawUrl) continue;
+      const width = descriptor?.endsWith("w") ? Number(descriptor.slice(0, -1)) : 0;
+      if (!best || (width > best.width && width <= 2400)) {
+        best = { url: rawUrl, width };
       }
-      if (child.type !== "tag") return;
-
-      const $child = $(child);
-      const tag = child.name?.toLowerCase() ?? "";
-
-      if (tag === "br") {
-        // Preserve line break as a text run with current styling so
-        // adjacent text on the next line inherits the right font.
-        runs.push({ text: "\n", ...opts });
-        return;
-      }
-
-      // Block-level tags inside inline content (e.g., a <p> inside a <li>)
-      // should be rendered as separate text with newline boundaries.
-      const blockTags = ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6"];
-      if (blockTags.includes(tag)) {
-        // Ensure we have a newline before the block content.
-        if (runs.length && !runs[runs.length - 1].text.endsWith("\n")) {
-          runs.push({ text: "\n", ...opts });
-        }
-        walk($child, opts);
-        // Ensure we have a newline after the block content.
-        if (runs.length && !runs[runs.length - 1].text.endsWith("\n")) {
-          runs.push({ text: "\n", ...opts });
-        }
-        return;
-      }
-
-      const childOpts = { ...opts };
-      if (tag === "strong" || tag === "b") childOpts.bold = true;
-      if (tag === "em" || tag === "i") childOpts.italic = true;
-      if (tag === "sup") childOpts.superscript = true;
-      if (tag === "a") {
-        const href = $child.attr("href");
-        if (href) childOpts.link = href;
-      }
-      walk($child, childOpts);
-    });
-  };
-
-  walk(node, {});
-
-  // Post-process: merge adjacent runs with identical styling and drop
-  // empty runs. This keeps the run array small and avoids PDF generator
-  // font switches for every text node.
-  const merged = mergeRuns(runs);
-  // Trim leading/trailing whitespace-only runs. parseInlineRuns adds
-  // `\n` runs around block-level tags (e.g. when a `<blockquote>` wraps
-  // its content in `<p>` tags, or a `<td>` contains a `<p>`). Without
-  // trimming, those boundary newlines render as stray blank lines at
-  // the start/end of the rendered block in the PDF. Trimming the joined
-  // text alone isn't enough — the runs themselves need to be clean so
-  // the PDF generator's renderRuns() doesn't draw blank lines.
-  return trimRuns(merged);
-}
-
-/** Concatenate all run texts into a single string. */
-function runsText(runs: InlineRun[]): string {
-  return runs.map((r) => r.text).join("");
-}
-
-/** Merge adjacent runs with identical styling into one run. */
-function mergeRuns(runs: InlineRun[]): InlineRun[] {
-  const out: InlineRun[] = [];
-  for (const r of runs) {
-    const last = out[out.length - 1];
-    if (
-      last &&
-      !!last.bold === !!r.bold &&
-      !!last.italic === !!r.italic &&
-      !!last.superscript === !!r.superscript &&
-      last.link === r.link
-    ) {
-      last.text += r.text;
-    } else {
-      out.push({ ...r });
+    }
+    if (best) {
+      const resolved = absolutize(best.url, baseUrl);
+      if (resolved) return resolved;
     }
   }
-  // Drop empty runs
-  return out.filter((r) => r.text.length > 0);
+  return (
+    absolutize(img.attr("src"), baseUrl) ??
+    absolutize(img.attr("data-src"), baseUrl) ??
+    undefined
+  );
+}
+
+/** Push an image block for a `<figure>` / `.captioned-image-container`. */
+function pushImage(state: ParseState, node: AnyNode) {
+  const { baseUrl } = state;
+  const img = node.find("img").first();
+  if (!img.length) return;
+
+  // Substack stashes the un-resized original on the wrapping link and in
+  // a `data-attrs` JSON blob; either beats the CDN thumbnail in `src`.
+  // Whichever we pick, the plain `src` is kept as a fallback so a stale
+  // original never costs us the picture entirely.
+  const srcUrl = pickImageUrl(img as unknown as AnyNode, baseUrl);
+  let url: string | undefined;
+
+  const attrs = node.find("[data-attrs]").first().attr("data-attrs");
+  if (attrs) {
+    try {
+      const json = JSON.parse(decodeEntities(attrs)) as { src?: string };
+      url = absolutize(json.src, baseUrl);
+    } catch {
+      /* fall through to the DOM */
+    }
+  }
+  if (!url) {
+    const link = node.find("a.image-link, a.image-link-expand").first().attr("href");
+    const linkUrl = absolutize(link, baseUrl);
+    if (linkUrl && /\.(png|jpe?g|webp|gif|avif)(\?|$)/i.test(linkUrl)) url = linkUrl;
+  }
+  if (!url) url = srcUrl;
+  if (!url) return;
+
+  const caption = node.find("figcaption").first().text().trim();
+  state.blocks.push({
+    type: "image",
+    url,
+    fallbackUrl: srcUrl && srcUrl !== url ? srcUrl : undefined,
+    caption: caption || undefined,
+    alt: img.attr("alt")?.trim() || undefined,
+  });
 }
 
 /**
- * Extract readable text from an element while preserving word boundaries
- * between inline children. Cheerio's default `.text()` concatenates child
- * text without separators, which is why we see things like
- * "Thariq@trq212" instead of "Thariq @trq212". We work around this by
- * inserting a space before each block-level boundary.
+ * Render Substack's "embedded post" card (`DigestPostEmbed`) as a single
+ * reference line rather than letting its headline, thumbnail and
+ * "Read full story" button leak into the article as content.
  */
-function cleanText(node: cheerio.Cheerio<any>): string {
-  // Replace <br> with newlines, then take text
-  const $ = node.constructor; // cheerio Cheerio constructor (bound)
-  // Quick hack: serialize to HTML, replace <br> and block boundaries
-  // with newlines, strip tags, decode entities.
-  const html = node.html() || node.text() || "";
-  if (!html) return "";
-  // If html() returned text (no tags), just return it
-  if (!html.includes("<")) return decodeEntities(html).trim();
-  // Replace block-level boundaries with newlines
-  const blockTags = [
-    "br", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
-    "blockquote", "ul", "ol", "tr", "td", "th",
-  ];
-  let out = html;
-  for (const t of blockTags) {
-    out = out.replace(new RegExp(`</?${t}[^>]*>`, "gi"), "\n");
+function pushLinkedPost(state: ParseState, node: AnyNode) {
+  const { baseUrl } = state;
+  const href = absolutize(node.find("a[href]").first().attr("href"), baseUrl);
+  const title = node.find("h1,h2,h3").first().text().trim();
+  if (!href && !title) return;
+
+  const runs: InlineRun[] = [{ text: "Linked post: ", italic: true }];
+  if (title) runs.push({ text: title, bold: true, link: href });
+  if (href) {
+    if (title) runs.push({ text: " — " });
+    runs.push({ text: href, link: href });
   }
-  // Strip remaining tags
-  out = out.replace(/<[^>]+>/g, "");
-  // Decode entities
-  out = decodeEntities(out);
-  // Collapse runs of whitespace within a line, preserve newlines
-  out = out
-    .split("\n")
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
-    .filter((line) => line.length > 0)
-    .join("\n");
-  return out.trim();
+  state.blocks.push({ type: "paragraph", text: runsText(runs), runs });
 }
 
+/** Substack's own decorative images that shouldn't appear as content. */
+function isJunkImage(url: string): boolean {
+  const u = url.toLowerCase();
+  return (
+    u.includes("avatar") ||
+    u.includes("/img/avatars/") ||
+    u.includes("substack.com/img/email/") ||
+    /_(20x20|40x40|64x64|80x80|96x96)\b/.test(u) ||
+    u.endsWith("/favicon.ico")
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Embedded tweets                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Render an embedded tweet from the `data-attrs` JSON Substack stores on
+ * the embed container. Parsing the JSON is far cleaner than walking the
+ * rendered DOM, which mashes the name, handle, body and engagement
+ * counts into one run-on string.
+ */
+function pushTweet(state: ParseState, node: AnyNode): boolean {
+  const raw =
+    node.attr("data-attrs") || node.find("[data-attrs]").first().attr("data-attrs");
+  if (!raw) return false;
+
+  interface TweetAttrs {
+    name?: string;
+    username?: string;
+    date?: string;
+    full_text?: string;
+    quoted_tweet?: TweetAttrs;
+    photos?: Array<{ url?: string; media_url_https?: string; alt_text?: string }>;
+  }
+
+  let json: TweetAttrs;
+  try {
+    json = JSON.parse(decodeEntities(raw)) as TweetAttrs;
+  } catch {
+    return false;
+  }
+  if (!json.full_text && !json.name) return false;
+
+  const lines: string[] = [];
+  const header = [json.name, json.username ? `(@${json.username})` : ""]
+    .filter(Boolean)
+    .join(" ");
+  if (header) lines.push(header);
+  if (json.full_text) lines.push(json.full_text.trim());
+  const quoted = json.quoted_tweet;
+  if (quoted?.full_text) {
+    lines.push(
+      `\nQuoting ${quoted.name ?? ""}${quoted.username ? ` (@${quoted.username})` : ""}:\n` +
+        quoted.full_text.trim(),
+    );
+  }
+
+  if (lines.length) state.blocks.push({ type: "quote", text: lines.join("\n") });
+
+  for (const photo of json.photos ?? []) {
+    const url = absolutize(photo.url || photo.media_url_https, state.baseUrl);
+    if (url) state.blocks.push({ type: "image", url, caption: photo.alt_text || undefined });
+  }
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Footnotes                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Substack renders footnotes in their own `<div class="footnote">` blocks
+ * after the article body. The old extractor never looked at them, so
+ * every superscript reference in the text pointed at nothing. We append
+ * them as a proper numbered section at the end of the PDF.
+ */
+function extractFootnotes(
+  $: cheerio.CheerioAPI,
+  scope: AnyNode,
+  baseUrl: string,
+): Block[] {
+  const notes = scope.find("div.footnote");
+  if (!notes.length) return [];
+
+  const collected: Array<{ number: string; runs: InlineRun[]; text: string }> = [];
+  notes.each((_, el) => {
+    const $note = $(el) as unknown as AnyNode;
+    const number = $note.find(".footnote-number").first().text().trim();
+    const content = $note.find(".footnote-content").first();
+    const target = (content.length ? content : $note) as unknown as AnyNode;
+    const runs = parseInlineRuns($, target, baseUrl);
+    const text = runsText(runs).trim();
+    if (text) collected.push({ number, runs, text });
+  });
+
+  if (!collected.length) return [];
+
+  // When the footnotes are simply numbered 1..n the list's own numbering
+  // says it better than a "1." glued onto the front of each body.
+  const sequential = collected.every((n, i) => Number(n.number) === i + 1);
+  const items: ListItem[] = collected.map((note) => {
+    if (sequential) return { text: note.text, runs: note.runs };
+    const label = note.number ? `${note.number}. ` : "";
+    return {
+      text: `${label}${note.text}`,
+      runs: label ? [{ text: label, bold: true }, ...note.runs] : note.runs,
+    };
+  });
+
+  return [
+    { type: "divider" },
+    { type: "heading", level: 2, text: "Footnotes" },
+    { type: "list", ordered: sequential, items },
+  ];
+}
+
+/* ------------------------------------------------------------------ */
+/*  Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
 function decodeEntities(s: string): string {
-  // cheerio `.text()` already decodes entities, but meta tag attributes
-  // come through `.attr()` and may still contain `&quot;` etc.
   return s
     .replace(/&quot;/g, '"')
     .replace(/&#x27;/g, "'")
     .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
-    .replace(/&nbsp;/g, " ");
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&");
+}
+
+/** Rough reading time from the extracted blocks (200 wpm). */
+function estimateReadingMinutes(blocks: Block[]): number | undefined {
+  let words = 0;
+  const countItems = (items: ListItem[]) => {
+    for (const item of items) {
+      words += item.text.split(/\s+/).filter(Boolean).length;
+      if (item.children) countItems(item.children);
+    }
+  };
+  for (const block of blocks) {
+    switch (block.type) {
+      case "paragraph":
+      case "heading":
+      case "quote":
+      case "code":
+      case "note":
+        words += block.text.split(/\s+/).filter(Boolean).length;
+        break;
+      case "list":
+        countItems(block.items);
+        break;
+      case "table":
+        for (const row of block.rows) {
+          for (const cell of row.cells) {
+            words += cell.text.split(/\s+/).filter(Boolean).length;
+          }
+        }
+        break;
+    }
+  }
+  if (!words) return undefined;
+  return Math.max(1, Math.round(words / 200));
+}
+
+/** Remove images that are Substack UI furniture, plus the cover image if
+ *  it also leads the body (otherwise it appears twice in the PDF). */
+function cleanImageBlocks(blocks: Block[], coverUrl?: string): Block[] {
+  const seen = new Set<string>();
+  if (coverUrl) seen.add(normalizeImageKey(coverUrl));
+  return blocks.filter((block) => {
+    if (block.type !== "image") return true;
+    if (!block.url || isJunkImage(block.url)) return false;
+    const key = normalizeImageKey(block.url);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /**
- * Shape of the Substack `/api/v1/posts/by-id/{id}` response. We only
- * declare the fields we actually read — the real payload has ~70 fields.
+ * Two Substack URLs can point at the same picture through different CDN
+ * transforms, so compare the underlying asset path rather than the URL.
  */
+function normalizeImageKey(url: string): string {
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(url);
+    } catch {
+      return url;
+    }
+  })();
+  const match = decoded.match(/([^/]+\.(?:png|jpe?g|webp|gif|avif))(?:\?|$)/i);
+  return (match ? match[1] : decoded).toLowerCase();
+}
+
+/* ------------------------------------------------------------------ */
+/*  Substack JSON API path                                             */
+/* ------------------------------------------------------------------ */
+
 interface SubstackPostApiResponse {
   post?: {
-    id?: number;
     title?: string;
     subtitle?: string;
-    slug?: string;
     canonical_url?: string;
     post_date?: string;
     body_html?: string;
     cover_image?: string | null;
-    description?: string;
-    publishedBylines?: Array<{
-      name?: string;
-      handle?: string;
-      photo_url?: string;
-    }>;
-  };
-  publication?: {
-    name?: string;
-    handle?: string;
+    audience?: string;
+    publishedBylines?: Array<{ name?: string; handle?: string }>;
   };
 }
 
-/**
- * Fetch a Substack post by its numeric post ID via Substack's public
- * `posts/by-id` endpoint. This is the most reliable extraction path
- * because:
- *   - it returns the full body HTML as a single string (no client-side
- *     rendering required — the network profile URL `substack.com/@handle/p-{id}`
- *     renders body content via React on the client, so the initial HTML
- *     doesn't contain it);
- *   - it includes structured `publishedBylines` (author name + handle)
- *     so we don't have to sniff meta tags;
- *   - it includes the canonical URL, cover image URL, post date, and
- *     subtitle as discrete JSON fields.
- *
- * Used for `substack.com/@handle/p-{id}` URLs and as a fallback for any
- * HTML extraction that returns an empty body (e.g. the post page changed
- * its DOM structure).
- */
 async function extractSubstackByApi(
   postId: string,
   originalUrl: string,
@@ -729,188 +1026,104 @@ async function extractSubstackByApi(
   let res: Response;
   try {
     res = await fetch(apiUrl, {
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "application/json",
-      },
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
       redirect: "follow",
     });
   } catch (err) {
     throw new ExtractionError(
-      `Could not reach Substack API: ${(err as Error).message}`,
+      `Could not reach the Substack API: ${(err as Error).message}`,
       err,
     );
   }
 
   if (res.status === 404) {
     throw new ExtractionError(
-      `Substack post ${postId} was not found (HTTP 404). The post may be deleted or members-only.`,
+      `Substack post ${postId} was not found. It may be deleted or subscriber-only.`,
     );
   }
   if (!res.ok) {
-    throw new ExtractionError(
-      `Substack API returned HTTP ${res.status} for post ${postId}.`,
-    );
+    throw new ExtractionError(`Substack API returned HTTP ${res.status} for post ${postId}.`);
   }
 
   let data: SubstackPostApiResponse;
   try {
     data = (await res.json()) as SubstackPostApiResponse;
   } catch (err) {
-    throw new ExtractionError(
-      "Substack API returned malformed JSON.",
-      err,
-    );
+    throw new ExtractionError("Substack API returned malformed JSON.", err);
   }
 
   const post = data.post;
-  if (!post || !post.title) {
-    throw new ExtractionError(
-      "Substack API response did not include a post title.",
-    );
+  if (!post?.title) {
+    throw new ExtractionError("Substack API response did not include a post.");
   }
-
-  // Parse the body HTML with cheerio so we can reuse `bodyToBlocks`.
-  const bodyHtml = post.body_html || "";
+  const bodyHtml = post.body_html ?? "";
   if (!bodyHtml.trim()) {
     throw new ExtractionError(
-      "Substack API returned an empty body. The post may be paywalled or unpublished.",
+      "Substack returned an empty body — the post is probably paywalled.",
     );
   }
 
-  // Wrap the body HTML in a container so `body.children()` walks
-  // top-level elements. Substack's body_html is a flat sequence of
-  // <p>, <h2>, <div class="captioned-image-container">, etc.
-  const $ = cheerio.load(`<div id="root">${bodyHtml}</div>`);
-  const body = $("#root");
-  const blocks = bodyToBlocks($, body);
+  const baseUrl = post.canonical_url || originalUrl;
+  const $ = cheerio.load(`<div id="__root">${bodyHtml}</div>`);
+  const root = $("#__root") as unknown as AnyNode;
+  stripChrome($, root);
 
-  // Author info
+  const blocks = bodyToBlocks($, root, baseUrl);
+  const footnotes = extractFootnotes($, root, baseUrl);
+  const coverImageUrl = post.cover_image || undefined;
+  const cleaned = cleanImageBlocks(blocks, coverImageUrl).concat(footnotes);
+
   const byline = post.publishedBylines?.[0];
-  const author = byline?.name;
-  const authorHandle = byline?.handle;
-
-  // Filter avatar/icon images that slipped through as blocks
-  const filteredBlocks = blocks.filter((b) => {
-    if (b.type !== "image") return true;
-    if (!b.url) return false;
-    const u = b.url.toLowerCase();
-    if (u.includes("avatar") || u.includes("icon")) return false;
-    if (u.includes("_40x40") || u.includes("_80x80") || u.includes("_20x20")) {
-      return false;
-    }
-    if (u.includes("/img/avatars/")) return false;
-    if (u.includes("substack.com/img/email/")) return false;
-    return true;
-  });
-
   return {
     source: "substack",
     sourceUrl: originalUrl,
     title: decodeEntities(post.title),
     subtitle: post.subtitle ? decodeEntities(post.subtitle) : undefined,
-    author: author ? decodeEntities(author) : undefined,
-    authorHandle,
+    author: byline?.name ? decodeEntities(byline.name) : undefined,
+    authorHandle: byline?.handle,
     publishedAt: post.post_date,
-    coverImageUrl: post.cover_image || undefined,
-    blocks: filteredBlocks,
+    coverImageUrl,
+    blocks: cleaned,
+    readingMinutes: estimateReadingMinutes(cleaned),
   };
 }
 
-export async function extractSubstack(
-  url: string,
-): Promise<ExtractedArticle> {
-  const parsed = parseSubstackUrl(url);
-  if (parsed.kind === "invalid") {
-    throw new ExtractionError(
-      "That doesn't look like a Substack article URL. Expected a URL like https://example.substack.com/p/slug or https://substack.com/@handle/p-12345.",
-    );
-  }
+/* ------------------------------------------------------------------ */
+/*  HTML path                                                          */
+/* ------------------------------------------------------------------ */
 
-  // Profile-style URLs (substack.com/@handle/p-{id}) MUST go through the
-  // API — the HTML page is client-rendered and the body is not in the
-  // initial response.
-  if (parsed.kind === "api") {
-    return extractSubstackByApi(parsed.postId, url);
-  }
-
-  // For canonical /p/{slug} URLs, try the HTML scrape first (it works
-  // for most publications). If the body comes back empty (e.g. the page
-  // changed structure or content is loaded via JS), we fall back to the
-  // API by looking up the post ID from the page's metadata.
-  try {
-    return await extractSubstackFromHtml(url);
-  } catch (err) {
-    // Try to recover via the API. We need the post ID — Substack embeds
-    // it in the page as a JSON blob or as a `data-post-id` attribute.
-    const postId = await tryLookupPostId(url);
-    if (postId) {
-      return extractSubstackByApi(postId, url);
-    }
-    throw err;
-  }
-}
-
-/**
- * Look up a Substack post ID from a /p/{slug} URL. We try:
- *   1. Fetching the HTML page and scraping for `data-post-id` or
- *      `"id":<number>` in embedded JSON.
- *   2. The legacy `?post_id=` query parameter (rarely used).
- *
- * Returns null if we can't find it.
- */
-async function tryLookupPostId(url: string): Promise<string | null> {
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": USER_AGENT },
-      redirect: "follow",
-    });
-    if (!res.ok) return null;
-    const html = await res.text();
-    // Look for the post ID in the embedded JSON state
-    const m =
-      html.match(/"post_id"\s*:\s*"?(\d+)"?/) ||
-      html.match(/data-post-id="(\d+)"/) ||
-      html.match(/"id"\s*:\s*(\d{6,})/);
-    return m ? m[1] : null;
-  } catch {
-    return null;
-  }
-}
-
-async function extractSubstackFromHtml(
-  url: string,
-): Promise<ExtractedArticle> {
+async function extractSubstackFromHtml(url: string): Promise<ExtractedArticle> {
   const html = await fetchSubstackHtml(url);
   const $ = cheerio.load(html);
 
-  // --- Title -------------------------------------------------------------
-  // Prefer og:title (already-decoded), fall back to <h1 class="post-title">
-  let title =
-    $('meta[property="og:title"]').attr("content")?.trim() ||
-    $("h1.post-title").first().text().trim() ||
-    $("h1").first().text().trim() ||
-    $("title").first().text().trim();
+  const canonical = $('link[rel="canonical"]').attr("href")?.trim();
+  const baseUrl = canonical || url;
 
-  if (title) title = decodeEntities(title);
-  if (!title) throw new ExtractionError("Could not find article title.");
+  const title =
+    decodeEntities(
+      $('meta[property="og:title"]').attr("content")?.trim() ||
+        $("h1.post-title").first().text().trim() ||
+        $("h1").first().text().trim() ||
+        $("title").first().text().trim() ||
+        "",
+    ) || "";
+  if (!title) throw new ExtractionError("Could not find the article title on that page.");
 
-  // --- Subtitle ----------------------------------------------------------
-  const subtitle = $("h3.subtitle").first().text().trim() ||
-    $('meta[property="og:description"]').attr("content")?.trim() ||
+  const subtitle =
+    $("h3.subtitle").first().text().trim() ||
+    decodeEntities($('meta[property="og:description"]').attr("content")?.trim() || "") ||
     undefined;
 
-  // --- Author ------------------------------------------------------------
   const author =
     $('meta[name="author"]').attr("content")?.trim() ||
     $('meta[property="article:author"]').attr("content")?.trim() ||
+    $(".byline-names a").first().text().trim() ||
     $(".author-name").first().text().trim() ||
     undefined;
 
-  // Author handle = subdomain (e.g. `astralcodexten.substack.com` -> astralcodexten)
   let authorHandle: string | undefined;
   try {
-    const u = new URL(url);
+    const u = new URL(baseUrl);
     if (u.hostname.endsWith(".substack.com")) {
       authorHandle = u.hostname.replace(/\.substack\.com$/, "");
     }
@@ -918,68 +1131,56 @@ async function extractSubstackFromHtml(
     /* ignore */
   }
 
-  // --- Published date ----------------------------------------------------
   const publishedAt =
     $('meta[property="article:published_time"]').attr("content")?.trim() ||
     $('meta[name="published_at"]').attr("content")?.trim() ||
-    $('meta[name="datePublished"]').attr("content")?.trim() ||
-    $(".post-meta-date").first().attr("datetime")?.trim() ||
+    $("time[datetime]").first().attr("datetime")?.trim() ||
     undefined;
 
-  // --- Body --------------------------------------------------------------
-  // Substack's canonical body container is `<div class="body markup">`.
-  // Older / custom themes may use `<div class="available-content">` or
-  // `<div class="post-content">` — try them in order of specificity.
-  const body =
-    $("div.body.markup").first() ||
-    $("div.available-content > div.body").first() ||
-    $("div.available-content").first() ||
-    $("div.post-content").first();
-
-  if (!body.length || !body.text().trim()) {
+  // Pick the body container. `.first()` always returns a (possibly
+  // empty) selection, so the previous `||` chain never actually fell
+  // through to its alternatives — each candidate needs a length check.
+  const candidates = [
+    "div.body.markup",
+    "div.available-content div.body",
+    "div.available-content",
+    "div.post-content",
+    "article",
+  ];
+  let body: AnyNode | null = null;
+  for (const selector of candidates) {
+    const found = $(selector).first() as unknown as AnyNode;
+    if (found.length && found.text().trim()) {
+      body = found;
+      break;
+    }
+  }
+  if (!body) {
     throw new ExtractionError(
-      "Found the Substack page but could not locate the article body. The post may be paywalled or loaded via JavaScript.",
+      "Found the page but not the article body — the post may be paywalled or rendered by JavaScript.",
     );
   }
 
-  const blocks = bodyToBlocks($, body);
+  const paywalled = $(".paywall, .paywall-content, [data-component-name*='Paywall']").length > 0;
 
-  // --- Cover image -------------------------------------------------------
-  let coverImageUrl: string | undefined;
-  const ogImage = $('meta[property="og:image"]').attr("content")?.trim();
-  if (ogImage) {
-    coverImageUrl = ogImage;
-  } else {
-    // First image in the body that's not an avatar/icon
-    body.find("img").each((_, img) => {
-      const src = $(img).attr("src");
-      if (
-        src &&
-        !src.includes("avatar") &&
-        !src.includes("icon") &&
-        !src.includes("_40x40") &&
-        !src.includes("_80x80")
-      ) {
-        coverImageUrl = src;
-        return false; // break
-      }
-    });
+  stripChrome($, body);
+  const blocks = bodyToBlocks($, body, baseUrl);
+
+  // Footnotes live next to the body, not inside it.
+  const scope = ($("div.available-content").first().length
+    ? $("div.available-content").first()
+    : $("body").first()) as unknown as AnyNode;
+  const footnotes = extractFootnotes($, scope, baseUrl);
+
+  let coverImageUrl = $('meta[property="og:image"]').attr("content")?.trim() || undefined;
+  if (coverImageUrl && isJunkImage(coverImageUrl)) coverImageUrl = undefined;
+
+  const cleaned = cleanImageBlocks(blocks, coverImageUrl).concat(footnotes);
+  if (!cleaned.length) {
+    throw new ExtractionError(
+      "The article body was empty after parsing — the post may be subscriber-only.",
+    );
   }
-
-  // Filter out avatar/icon images that slipped through as blocks
-  const filteredBlocks = blocks.filter((b) => {
-    if (b.type !== "image") return true;
-    if (!b.url) return false;
-    const u = b.url.toLowerCase();
-    if (u.includes("avatar") || u.includes("icon")) return false;
-    if (u.includes("_40x40") || u.includes("_80x80") || u.includes("_20x20")) {
-      return false;
-    }
-    // Substack serves tiny social icons from these paths
-    if (u.includes("/img/avatars/")) return false;
-    if (u.includes("substack.com/img/email/")) return false;
-    return true;
-  });
 
   return {
     source: "substack",
@@ -990,6 +1191,52 @@ async function extractSubstackFromHtml(
     authorHandle,
     publishedAt,
     coverImageUrl,
-    blocks: filteredBlocks,
+    blocks: cleaned,
+    readingMinutes: estimateReadingMinutes(cleaned),
+    warning: paywalled
+      ? "This post is partly subscriber-only; the PDF contains the free preview."
+      : undefined,
   };
+}
+
+/** Find a post's numeric ID so we can fall back to the JSON API. */
+async function tryLookupPostId(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(url, { headers: { "User-Agent": USER_AGENT }, redirect: "follow" });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const match =
+      html.match(/"post_id"\s*:\s*"?(\d+)"?/) ||
+      html.match(/data-post-id="(\d+)"/) ||
+      html.match(/"id"\s*:\s*(\d{6,})/);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function extractSubstack(url: string): Promise<ExtractedArticle> {
+  const parsed = parseSubstackUrl(url);
+  if (parsed.kind === "invalid") {
+    throw new ExtractionError(
+      "That doesn't look like a Substack article URL. Expected something like " +
+        "https://example.substack.com/p/slug or https://substack.com/@handle/p-12345.",
+    );
+  }
+
+  if (parsed.kind === "api") return extractSubstackByApi(parsed.postId, url);
+
+  try {
+    return await extractSubstackFromHtml(parsed.url);
+  } catch (err) {
+    const postId = await tryLookupPostId(parsed.url);
+    if (postId) {
+      try {
+        return await extractSubstackByApi(postId, url);
+      } catch {
+        throw err; // report the original, more specific failure
+      }
+    }
+    throw err;
+  }
 }
