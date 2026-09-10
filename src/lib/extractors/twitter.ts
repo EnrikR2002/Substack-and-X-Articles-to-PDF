@@ -1,5 +1,6 @@
 import type { Block, ExtractedArticle, InlineRun } from "./types";
 import { ExtractionError } from "./types";
+import { estimateXReadingMinutes, fetchFxArticle } from "./x-article";
 
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
@@ -15,9 +16,11 @@ const USER_AGENT =
  *     in `entities.media` no longer carry `media_url_https`, so every
  *     image was dropped from the PDF;
  *   - quoted posts are under `quoted_tweet`, not `quoted_status`.
+ *
+ * Article bodies never come from here (only title/preview/cover). The
+ * full body comes from the public FxTwitter mirror (see x-article.ts).
  */
 const SYNDICATION_BASE = "https://cdn.syndication.twimg.com";
-
 interface MediaDetail {
   type?: string;
   media_url_https?: string;
@@ -237,15 +240,40 @@ export async function extractXTweet(url: string): Promise<ExtractedArticle> {
   const author = user?.name || (parsed.handle ? `@${parsed.handle}` : undefined);
 
   // --- A post that links to an X article ------------------------------
+  // Syndication only gives title/preview/cover. The full body comes
+  // from the public FxTwitter mirror (no login needed). If the mirror
+  // has no body we fall back to the old preview-only output.
   if (tweet.article) {
     const article = tweet.article;
+    const fx = await fetchFxArticle(parsed.id, user?.screen_name ?? parsed.handle);
+    if (fx) {
+      const postBody = bodyText(tweet);
+      const trailer: Block[] = [...paragraphsFrom(postBody), ...mediaBlocks(tweet)];
+      const blocks: Block[] = [
+        ...fx.blocks,
+        ...(trailer.length
+          ? [{ type: "divider" } as Block, { type: "heading", level: 2, text: "Original post" } as Block, ...trailer]
+          : []),
+      ];
+      return {
+        source: "x",
+        sourceUrl: url,
+        title: fx.title || article.title || "Untitled X article",
+        author,
+        authorHandle: user?.screen_name ?? parsed.handle,
+        publishedAt: tweet.created_at,
+        coverImageUrl: fx.coverUrl ?? article.cover_media?.media_info?.original_img_url,
+        blocks,
+        readingMinutes: estimateXReadingMinutes(blocks),
+      };
+    }
     const blocks: Block[] = [];
     const preview = article.preview_text?.trim();
     if (preview) blocks.push({ type: "quote", text: preview });
     blocks.push({
       type: "note",
       text:
-        "The full body of an X article is only visible to logged-in readers on x.com, " +
+        "The full body of this X article could not be loaded, " +
         "so this PDF contains its title, cover image and preview text. Open the original " +
         "link to read the rest.",
     });
@@ -265,7 +293,7 @@ export async function extractXTweet(url: string): Promise<ExtractedArticle> {
       publishedAt: tweet.created_at,
       coverImageUrl: article.cover_media?.media_info?.original_img_url,
       blocks,
-      warning: "X article bodies require sign-in; only the preview could be included.",
+      warning: "The full X article body could not be loaded; only the preview is included.",
     };
   }
 
@@ -311,9 +339,9 @@ export async function extractXTweet(url: string): Promise<ExtractedArticle> {
 }
 
 /**
- * Direct article URLs (x.com/i/article/{id}) need authentication for the
- * body. We try the syndication endpoint in case the id doubles as the
- * seed post's id, then explain the limitation.
+ * Direct article URLs (x.com/i/article/{id}). The syndication endpoint
+ * can't resolve these, but the FxTwitter mirror can in case the id is a
+ * tweet id; otherwise explain the limitation.
  */
 export async function extractXArticle(
   url: string,
@@ -327,13 +355,31 @@ export async function extractXArticle(
       );
     }
   } catch {
+    /* fall through to the FxTwitter mirror attempt below */
+  }
+
+  // The article rest_id sometimes resolves through the mirror as well.
+  try {
+    const fx = await fetchFxArticle(parsed.id, parsed.handle);
+    if (fx && fx.blocks.length) {
+      return {
+        source: "x",
+        sourceUrl: url,
+        title: fx.title || "Untitled X article",
+        authorHandle: parsed.handle,
+        coverImageUrl: fx.coverUrl,
+        blocks: fx.blocks,
+        readingMinutes: estimateXReadingMinutes(fx.blocks),
+      };
+    }
+  } catch {
     /* fall through to the explanation below */
   }
 
   throw new ExtractionError(
-    "Direct X article links (x.com/i/article/…) need a signed-in session to read the body. " +
+    "Could not load that X article. " +
       "Paste the link to the post that shares the article instead — that one includes its " +
-      "title, cover image and preview.",
+      "title, cover image and full text.",
   );
 }
 

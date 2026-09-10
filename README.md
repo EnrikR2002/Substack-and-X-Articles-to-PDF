@@ -7,8 +7,8 @@ read offline.
   tables, blockquotes, code blocks, footnotes, clickable links and images.
   Custom domains, `substack.com/@handle/p-123`, and `open.substack.com`
   share links all work.
-- **X / Twitter** — post text, quoted posts and media. X articles include
-  the title, cover image and preview (the body needs a signed-in session).
+- **X / Twitter** — post text, quoted posts and media. X articles convert
+  with full text, headings, lists, code blocks, cover image and inline images.
 - Greek letters, arrows, maths symbols and typographic punctuation
   (5α-reductase, 3β-HSD, ≤, →, µg, 37 °C, “curly quotes”, em dashes) all
   render correctly — the PDF embeds real Unicode fonts.
@@ -90,6 +90,8 @@ src/app/page.tsx              the single-page UI
 src/app/api/convert/route.ts  POST { url } → application/pdf
 src/app/api/inspect/route.ts  GET ?url=… → the parsed article as JSON (debugging)
 src/lib/extractors/           URL routing + Substack and X parsers → Block[]
+src/lib/extractors/x-article.ts X article full body via the public FxTwitter
+                                mirror (Draft.js content → Block[]), no login needed
 src/lib/pdf-generator.ts      Block[] → PDF (layout, pagination, bookmarks)
 src/lib/fonts.ts              Unicode font registration + text sanitising
 src/lib/image.ts              image fetch, format conversion, slicing

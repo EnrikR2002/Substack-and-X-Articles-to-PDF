@@ -377,7 +377,7 @@ export default function Home() {
                 <div className="w-1.5 h-1.5 rounded-full bg-stone-400 mt-1.5 flex-shrink-0" />
                 <p>
                   <strong className="text-stone-700 dark:text-stone-300">X / Twitter:</strong> post
-                  text, quoted posts and media. X articles include title, cover and preview.
+                  text, quoted posts and media. X articles include the full text, cover and images.
                 </p>
               </div>
               <div className="flex items-start gap-2">
