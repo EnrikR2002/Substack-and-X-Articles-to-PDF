@@ -25,7 +25,13 @@ if not exist "node_modules" (
   if errorlevel 1 goto failed
 )
 
-if not exist ".next\BUILD_ID" (
+set NEED_BUILD=0
+if not exist ".next\BUILD_ID" set NEED_BUILD=1
+if %NEED_BUILD%==0 (
+  powershell -NoProfile -NonInteractive -Command "$src = Get-ChildItem -Recurse -File 'src' ^| Sort-Object LastWriteTime -Descending ^| Select-Object -First 1; $build = Get-Item '.next\BUILD_ID'; if ($src.LastWriteTime -gt $build.LastWriteTime) { exit 1 } else { exit 0 }"
+  if errorlevel 1 set NEED_BUILD=1
+)
+if %NEED_BUILD%==1 (
   echo   Building the app. This happens once, and again after any code change...
   echo.
   call npm run build

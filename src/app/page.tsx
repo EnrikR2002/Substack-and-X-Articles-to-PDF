@@ -399,6 +399,7 @@ export default function Home() {
             {[
               "https://example.substack.com/p/post-slug",
               "https://substack.com/@handle/p-123456789",
+              "https://substack.com/home/post/p-123456789",
               "https://open.substack.com/pub/name/p/post-slug",
               "https://www.custom-domain.com/p/post-slug",
               "https://x.com/user/status/1234567890",

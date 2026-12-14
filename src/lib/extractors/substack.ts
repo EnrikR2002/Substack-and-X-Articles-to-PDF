@@ -26,12 +26,14 @@ const USER_AGENT =
  *   https://example.substack.com/p/{slug}
  *   https://www.lennysnewsletter.com/p/{slug}    (custom domain)
  *   https://substack.com/@handle/p-{id}          (network profile URL)
+ *   https://substack.com/home/post/p-{id}        (home-feed share URL)
  *   https://open.substack.com/pub/{pub}/p/{slug} (share URL)
  */
 export function looksLikeSubstack(url: URL): boolean {
   const host = url.hostname;
   if (host.endsWith(".substack.com")) return true;
   if (host === "substack.com" && url.pathname.startsWith("/@")) return true;
+  if (host === "substack.com" && url.pathname.startsWith("/home/post/p-")) return true;
   if (url.pathname.startsWith("/p/")) return true;
   return false;
 }
@@ -56,6 +58,14 @@ export function parseSubstackUrl(rawUrl: string): ParsedSubstackUrl {
   const profileMatch = u.pathname.match(/^\/@[^/]+\/p-(\d+)$/);
   if (host === "substack.com" && profileMatch) {
     return { kind: "api", postId: profileMatch[1] };
+  }
+
+  // substack.com/home/post/p-{id} — the home-feed share URL (the "Share"
+  // button on substack.com/home copies this). Like the profile URL it is
+  // client-rendered, so it goes through the JSON API too.
+  const homeMatch = u.pathname.match(/^\/home\/post\/p-(\d+)/);
+  if (host === "substack.com" && homeMatch) {
+    return { kind: "api", postId: homeMatch[1] };
   }
 
   // open.substack.com/pub/{publication}/p/{slug} — the "share" URL that
@@ -1220,7 +1230,8 @@ export async function extractSubstack(url: string): Promise<ExtractedArticle> {
   if (parsed.kind === "invalid") {
     throw new ExtractionError(
       "That doesn't look like a Substack article URL. Expected something like " +
-        "https://example.substack.com/p/slug or https://substack.com/@handle/p-12345.",
+        "https://example.substack.com/p/slug, https://substack.com/@handle/p-12345, " +
+        "or https://substack.com/home/post/p-12345.",
     );
   }
 

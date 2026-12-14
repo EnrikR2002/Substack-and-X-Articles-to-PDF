@@ -48,6 +48,7 @@ export async function extractArticle(rawUrl: string): Promise<ExtractedArticle> 
       throw new ExtractionError(
         "Please link to a specific Substack post. Accepted formats: " +
           "https://example.substack.com/p/slug, https://substack.com/@handle/p-12345, " +
+          "https://substack.com/home/post/p-12345, " +
           "or https://open.substack.com/pub/name/p/slug.",
       );
     }
