@@ -1,0 +1,1 @@
+{"name":"enrik-article-to-pdf","private":true,"type":"module","scripts":{"build":"node scripts/build.mjs","test":"node --test tests/*.test.mjs"},"dependencies":{"buffer":"^6.0.3","cheerio":"^1.2.0","docx":"^9.17.0","pdfkit":"^0.19.1"},"devDependencies":{"esbuild":"^0.25.0"}}

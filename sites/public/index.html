@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Save public Substack and X articles as PDF or editable Word documents.">
+<title>Article to PDF</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/ui.js"></script>
+</head>
+<body>
+<header><div class="bar"><span class="mark" aria-hidden="true">PDF</span><span>Article to PDF</span></div></header>
+<main>
+  <div class="intro">
+    <div class="sources" aria-label="Supported sources"><span>Substack</span><span>X / Twitter</span></div>
+    <h1>Good reads, saved offline.</h1>
+    <p>Turn a public Substack post or X article into a PDF or editable Word document with readable text, links and available images.</p>
+  </div>
+  <form id="converter">
+    <div class="format-picker"><label for="output-format">File format</label><select id="output-format"><option value="pdf">PDF (.pdf)</option><option value="docx">Word (.docx)</option></select></div>
+    <label for="article-url">Article link</label>
+    <div class="controls">
+      <input id="article-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2048" placeholder="https://publication.substack.com/p/…" required aria-describedby="scope">
+      <button type="submit" id="convert">Convert to PDF</button>
+    </div>
+    <p id="scope" class="secondary">Use a substack.com, x.com or twitter.com link. Custom Substack domains aren’t supported here. Only publicly available content can be read.</p>
+    <div id="pending" hidden><p id="status" role="status" aria-live="polite"></p><button type="button" class="quiet" id="cancel">Cancel</button></div>
+    <p id="error" role="alert" hidden></p>
+  </form>
+  <section id="result" class="result" hidden aria-labelledby="ready-title">
+    <p class="eyebrow" id="result-format">PDF ready</p>
+    <h2 id="ready-title"></h2>
+    <p class="secondary" id="result-warning" hidden></p>
+    <div class="actions"><a class="button" id="save" download>Save PDF</a><a class="button quiet" id="open" target="_blank" rel="noopener noreferrer">Open PDF</a></div>
+    <p class="secondary" id="pdf-help">If Save doesn’t start a download, open the PDF and use your browser’s save or share controls.</p>
+  </section>
+  <details id="manual">
+    <summary>Link not loading? Paste text instead.</summary>
+    <p class="secondary">Paste text you have permission to save. It stays in your browser.</p>
+    <label for="paste-title">Title (optional)</label><input type="text" id="paste-title" maxlength="140">
+    <label for="paste-text">Article text</label><textarea id="paste-text" rows="6" maxlength="80000" placeholder="Paste the text here"></textarea>
+    <button type="button" id="paste-convert">Make PDF from text</button>
+  </details>
+  <noscript>This converter needs JavaScript to create and save the document.</noscript>
+</main>
+</body>
+</html>
