@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {execFileSync} from "node:child_process";
 const demo = {
-  source:"substack", sourceUrl:"https://example.substack.com/p/word", title:"Editable Article",
+  source:"substack", sourceUrl:"https://example.substack.com/p/word", title:"Editable Article", subtitle:"A line under the title",
   author:"Example Author",
   blocks:[
     {type:"heading",level:2,text:"Section one"},
@@ -31,6 +31,8 @@ test("Word download is editable OOXML with styles, links, lists and a real table
     const rel=read("word/_rels/document.xml.rels");
     assert.match(read("[[]Content_Types].xml"),/wordprocessingml\.document\.main\+xml/);
     for(const needle of ["Editable Article","Section one","α and β","37 °C","<w:tbl>","<w:numPr>","function test()","<w:hyperlink","Heading2"]) assert.ok(doc.includes(needle),needle);
+    assert.match(doc,/<w:pStyle w:val="Subtitle"\/>.*?A line under the title/);
+    assert.match(read("word/styles.xml"),/w:styleId="Subtitle"/);
     assert.match(rel,/https:\/\/example\.substack\.com\/p\/word/);
     if(process.env.ARTICLE_DOCX_SAMPLE)await writeFile(process.env.ARTICLE_DOCX_SAMPLE,bytes);
   } finally {await rm(dir,{recursive:true,force:true});}
