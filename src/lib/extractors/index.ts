@@ -13,25 +13,27 @@ import { extractX, parseXUrl } from "./twitter";
  * round-trip on the wrong platform.
  */
 export async function extractArticle(rawUrl: string): Promise<ExtractedArticle> {
-  const url = rawUrl.trim();
-  if (!url) throw new ExtractionError("Please provide a URL.");
+  const pasted = rawUrl.trim();
+  if (!pasted) throw new ExtractionError("Please provide a URL.");
 
   let parsed: URL;
   try {
-    parsed = new URL(url);
+    parsed = new URL(pasted);
   } catch {
     // Try prepending https:// if the user pasted a bare domain
     try {
-      parsed = new URL(`https://${url}`);
+      parsed = new URL(`https://${pasted}`);
     } catch {
       throw new ExtractionError("That doesn't look like a valid URL.");
     }
   }
+  // Everything below uses the completed link, so "x.com/…" works like "https://x.com/…".
+  const url = parsed.href;
 
   const host = parsed.hostname.replace(/^www\./, "");
 
   // Twitter / X
-  if (host === "x.com" || host === "twitter.com") {
+  if (host === "x.com" || host === "twitter.com" || host === "mobile.twitter.com") {
     if (!parseXUrl(url)) {
       throw new ExtractionError(
         "Please link directly to a tweet or article: x.com/{user}/status/{id} or x.com/i/article/{id}",
