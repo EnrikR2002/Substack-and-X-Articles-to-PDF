@@ -4,9 +4,9 @@
 //   node scripts/launch-check.mjs installed  remember that this package list is installed
 //   node scripts/launch-check.mjs build      exit 1 when the app must be rebuilt
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const STAMP = join("node_modules", ".article-to-pdf-lock");
 const BUILD_INPUTS = ["src", "next.config.ts", "tailwind.config.ts", "postcss.config.mjs", "tsconfig.json", "package.json", "package-lock.json"];
@@ -37,7 +37,8 @@ export function needsBuild(root) {
   return BUILD_INPUTS.some((path) => newestChange(join(root, path)) > builtAt);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves links in the script's path (a moved Documents folder, say), so compare real paths.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = process.cwd();
   const command = process.argv[2];
   if (command === "installed") markInstalled(root);

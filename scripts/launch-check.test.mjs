@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { markInstalled, needsBuild, needsInstall } from "./launch-check.mjs";
 
 function project(t) {
@@ -42,4 +44,15 @@ test("rebuilds after a code or package change, and not otherwise", (t) => {
   assert.equal(needsBuild(root), true);
   rmSync(join(root, ".next/BUILD_ID"));
   assert.equal(needsBuild(root), true);
+});
+
+test("still answers when the app's folder is reached through a link", (t) => {
+  const { root } = project(t);
+  const link = join(root, "linked");
+  symlinkSync(fileURLToPath(new URL(".", import.meta.url)), link, "junction");
+  const run = (command) => spawnSync(process.execPath, [join(link, "launch-check.mjs"), command], { cwd: root }).status;
+  assert.equal(run("install"), 1);
+  assert.equal(run("installed"), 0);
+  assert.equal(run("install"), 0);
+  assert.equal(run("build"), 0);
 });
