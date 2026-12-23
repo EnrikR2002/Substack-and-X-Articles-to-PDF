@@ -58,3 +58,25 @@ for (const link of ["https://example.substack.com/p/a-post", "example.substack.c
     assert.ok(article.blocks.some((block) => block.text === "Body text of the post."));
   });
 }
+
+const X_LINK = "https://x.com/example/status/2012378465664745795";
+const words = (article) => article.blocks.filter((block) => block.type === "paragraph").map((block) => block.text).join("\n\n");
+
+test("keeps the last characters of an X post with emoji", async (t) => {
+  const said = "Big news 🚀🔥🎉 we ship today";
+  // X counts each emoji as one character and adds the media link after the range.
+  const post = { text: `${said} https://t.co/abc`, display_text_range: [0, Array.from(said).length] };
+  assert.equal(words(await read(t, X_LINK, post)), said);
+});
+
+test("shows & < > in an X post as typed", async (t) => {
+  const text = "Q&amp;A: is 2 &lt; 3 &gt; 1? Write &amp;lt; for a bracket";
+  assert.equal(words(await read(t, X_LINK, { text })), "Q&A: is 2 < 3 > 1? Write &lt; for a bracket");
+});
+
+test("does not cut a long X post to the length of its short text", async (t) => {
+  const text = "The start of a long post";
+  const whole = `${text} and everything that comes after it.`;
+  const post = { text, display_text_range: [0, text.length], note_tweet: { text: whole } };
+  assert.equal(words(await read(t, X_LINK, post)), whole);
+});
