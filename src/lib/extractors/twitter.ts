@@ -143,6 +143,12 @@ function mediaOf(tweet: TweetResponse): MediaDetail[] {
     .map((p) => ({ type: "photo", media_url_https: p.url }));
 }
 
+/** X escapes these three characters in post text. `&amp;` goes last so that
+ *  a post that really says "&lt;" keeps it. */
+function decodeXEntities(text: string): string {
+  return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+
 /**
  * The visible body of a post.
  *
@@ -151,10 +157,16 @@ function mediaOf(tweet: TweetResponse): MediaDetail[] {
  * stray "https://t.co/…" that used to end every converted post.
  */
 function bodyText(tweet: TweetResponse): string {
-  const raw = tweet.note_tweet?.text || tweet.full_text || tweet.text || "";
+  const note = tweet.note_tweet?.text;
+  // X counts the range in whole characters, so an emoji is one, not two as in
+  // a JavaScript string. It describes the short text, never the long note.
+  const chars = Array.from(note || tweet.full_text || tweet.text || "");
   const range = tweet.display_text_range;
-  let text =
-    range && range.length === 2 && range[1] <= raw.length ? raw.slice(range[0], range[1]) : raw;
+  const visible =
+    !note && range && range.length === 2 && range[1] <= chars.length
+      ? chars.slice(range[0], range[1])
+      : chars;
+  let text = decodeXEntities(visible.join(""));
 
   for (const u of tweet.entities?.urls ?? []) {
     if (u.url && u.expanded_url) text = text.split(u.url).join(u.expanded_url);
