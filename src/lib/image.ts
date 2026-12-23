@@ -17,7 +17,7 @@
  *     image (cover + first body image, or a logo used as a divider)
  */
 
-import sharp from "sharp";
+import sharp, { type Metadata } from "sharp";
 
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
@@ -124,7 +124,7 @@ async function fetchBytes(url: string, timeoutMs: number): Promise<Buffer | null
  * source has no alpha channel, since JPEG is far smaller for photos.
  */
 async function normalize(buffer: Buffer): Promise<PreparedImage | null> {
-  let meta: sharp.Metadata;
+  let meta: Metadata;
   try {
     meta = await sharp(buffer, { animated: false }).metadata();
   } catch {
