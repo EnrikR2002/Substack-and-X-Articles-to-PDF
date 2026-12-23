@@ -47,7 +47,7 @@ export async function generateDocx(article: ExtractedArticle): Promise<Uint8Arra
     const date = new Date(article.publishedAt);
     if (!Number.isNaN(date.valueOf())) meta.push(new Intl.DateTimeFormat("en",{dateStyle:"long",timeZone:"UTC"}).format(date));
   }
-  if (article.subtitle) paragraphs.push(new Paragraph({heading:HeadingLevel.SUBTITLE,children:inline(article.subtitle),keepNext:true}));
+  if (article.subtitle) paragraphs.push(new Paragraph({style:"Subtitle",children:inline(article.subtitle),keepNext:true}));
   if (meta.some(Boolean)) paragraphs.push(new Paragraph({children:inline(meta.filter(Boolean).join(", "))}));
   const source = safeLink(article.sourceUrl);
   if (source) paragraphs.push(new Paragraph({children:inline("",[{text:"Original " + (article.source === "substack" ? "Substack post" : "X post"),link:source}])}));
@@ -140,7 +140,8 @@ export async function generateDocx(article: ExtractedArticle): Promise<Uint8Arra
   const doc = new Document({
     title:clean(article.title), creator:clean(article.author || article.authorHandle || "Article to PDF"),
     numbering:{config:numbering},
-    styles:{default:{document:{run:{font:"Times New Roman",size:24},paragraph:{spacing:{after:120,line:264}}}}},
+    styles:{default:{document:{run:{font:"Times New Roman",size:24},paragraph:{spacing:{after:120,line:264}}}},
+      paragraphStyles:[{id:"Subtitle",name:"Subtitle",basedOn:"Normal",next:"Normal",quickFormat:true,run:{size:28,color:"595959"}}]},
     sections:[{properties:{page:{margin:{top:1440,bottom:1440,left:1440,right:1440}}},children:paragraphs}],
   });
   const blob = await Packer.toBlob(doc);
